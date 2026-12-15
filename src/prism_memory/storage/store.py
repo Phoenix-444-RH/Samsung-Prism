@@ -47,7 +47,13 @@ class Store:
         if not obs.consent:raise PermissionError('consent required')
         with self.lock,self.db:
             changed=self._write(obs,key)
-            if changed:self.rebuild(obs.user_id);self.log(obs.user_id,correlation,'INGEST',{'event_id':obs.event_id})
+            if changed:
+                preds={c.predicate for c in obs.claims}
+                if preds and not any(c.supersede or (c.source_class=='user_correction') for c in obs.claims):
+                    self.rebuild_predicates(obs.user_id,preds)
+                else:
+                    self.rebuild(obs.user_id)
+                self.log(obs.user_id,correlation,'INGEST',{'event_id':obs.event_id})
         return changed
     def batch(self,observations):
         users=set()
@@ -83,6 +89,40 @@ class Store:
             self.db.execute('INSERT INTO outbox VALUES(?,?,?)',(b['id'],user,'upsert'))
         for q in qs:self.db.execute('INSERT INTO questions VALUES(?,?,?,?)',(user,q['scope'],q['sensitivity'],encode(q)))
         for a in au:self.log(user,'projection','DECIDE',a)
+    def rebuild_predicates(self,user,predicates):
+        """Incrementally rebuild only the affected predicates while leaving raw events and other topics untouched."""
+        all_events=self.get_events(user)
+        affected_events=[o for o in all_events if any(c.predicate in predicates for c in o.claims)]
+        if not affected_events:return
+        eps=episodes(affected_events);bs,qs,au=project(eps)
+        bs=[b for b in bs if b['predicate'] in predicates]
+        old_ids=[r[0] for r in self.db.execute('SELECT id,payload FROM beliefs WHERE user_id=?',(user,)) if json.loads(r[1]).get('predicate') in predicates]
+        for bid in old_ids:
+            self.db.execute('DELETE FROM beliefs WHERE user_id=? AND id=?',(user,bid))
+            self.db.execute('DELETE FROM search WHERE user_id=? AND id=?',(user,bid))
+            self.db.execute('DELETE FROM outbox WHERE user_id=? AND id=?',(user,bid))
+        timestamps={r['event_id']:r['recorded_at'] for r in self.db.execute('SELECT event_id,recorded_at FROM events WHERE user_id=?',(user,))}
+        evmap={e['id']:e for ep in eps for e in ep['evidence']}
+        for ep in eps:
+            self.db.execute('INSERT OR REPLACE INTO episodes VALUES(?,?,?,?,?)',(ep['id'],user,ep['scope'],ep['sensitivity'],encode(ep)))
+            for e in ep['evidence']:
+                if e['predicate'] in predicates:
+                    self.db.execute('INSERT OR REPLACE INTO evidence VALUES(?,?,?,?,?)',(e['id'],user,ep['scope'],ep['sensitivity'],encode(e)))
+        for b in bs:
+            times=[timestamps[eid] for e in b['evidence_ids'] for eid in evmap[e]['source_event_ids'] if eid in timestamps];b['recorded_at']=max(times,default=None)
+            appr=self.db.execute('SELECT approved FROM approvals WHERE user_id=? AND id=?',(user,b['id'])).fetchone()
+            if appr and b['epistemic_status'] not in ('retracted','expired','superseded'):
+                b['approval_status']='approved' if appr[0] else 'rejected'
+                if appr[0] and b['epistemic_status']=='candidate':b['epistemic_status']='active'
+            self.db.execute('INSERT OR REPLACE INTO beliefs VALUES(?,?,?,?,?,?,?)',(b['id'],user,b['scope'],b['sensitivity'],b['epistemic_status'],b['approval_status'],encode(b)))
+            self.db.execute('INSERT OR REPLACE INTO search VALUES(?,?,?,?,?)',(b['id'],user,b['scope'],b['sensitivity'],b['statement']+' '+encode(b['context_scope'])))
+            self.db.execute('INSERT OR REPLACE INTO outbox VALUES(?,?,?)',(b['id'],user,'upsert'))
+        for q in qs:
+            if q.get('memory_id') in {b['id'] for b in bs}:
+                self.db.execute('INSERT INTO questions VALUES(?,?,?,?)',(user,q['scope'],q['sensitivity'],encode(q)))
+        for a in au:
+            if a.get('memory_id') in {b['id'] for b in bs}:
+                self.log(user,'projection','DECIDE',a)
     def scoped(self,table,user,scopes,sensitivities,extra='',args=()):
         if table not in ('beliefs','episodes','evidence','questions'):raise ValueError('invalid table')
         if not scopes or not sensitivities:return []
@@ -102,7 +142,13 @@ class Store:
                 self.db.execute('INSERT OR IGNORE INTO erased_events VALUES(?,?)',(user,digest(eid)))
                 self.db.execute('DELETE FROM events WHERE user_id=? AND event_id=?',(user,eid))
             # Hash-only idempotency records are intentionally retained to block replays. No content is stored there.
-            self.db.execute('DELETE FROM audit WHERE user_id=?',(user,));self.db.execute('DELETE FROM approvals WHERE user_id=? AND id=?',(user,b['id']));self.db.execute('INSERT OR IGNORE INTO tombstones VALUES(?,?,?)',(user,b['id'],now()));self.rebuild(user)
+            # Scrub only audit entries tied to the erased memory or its source events; preserve unrelated audit history.
+            targets={b['id'],*events,*ids}
+            audit_rows=self.db.execute('SELECT id,payload FROM audit WHERE user_id=?',(user,)).fetchall()
+            for row in audit_rows:
+                if any(t in row['payload'] for t in targets):
+                    self.db.execute('DELETE FROM audit WHERE id=?',(row['id'],))
+            self.db.execute('DELETE FROM approvals WHERE user_id=? AND id=?',(user,b['id']));self.db.execute('INSERT OR IGNORE INTO tombstones VALUES(?,?,?)',(user,b['id'],now()));self.rebuild(user)
         self.db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
     def policy_put(self,p):
         with self.lock,self.db:self.db.execute('INSERT OR REPLACE INTO policies VALUES(?,?,?,?)',(p.user_id,p.policy_id,p.scope,p.text))

@@ -13,6 +13,8 @@ def adapt(payload:dict, mapping=None):
         except (KeyError,TypeError): continue
         data[target]=value
     data['channel']='perception'
+    if data.get('speaker_verified') is False:
+        raise ValueError('unverified speaker cannot write perception claims')
     # Ephemeral biometric identity and transcript statements are never trusted claims.
     for c in data.get('claims',[]):
         if c.get('source_class') not in ('user_action','sensor_context','ambient_speech','llm_inferred'): raise ValueError('untrusted source')

@@ -40,6 +40,7 @@ class Observation(Strict):
     consent_scope: str = 'general'
     sensitivity: Literal['general','private','sensitive'] = 'general'
     consent: bool = False
+    speaker_verified: bool | None = None
     channel: Literal['perception','authenticated_user'] = 'perception'
     @field_validator('recording_start')
     @classmethod

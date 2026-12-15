@@ -18,3 +18,4 @@ mapping:
   consent_scope: consent_scope
   sensitivity: sensitivity
   consent: consent
+  speaker_verified: speaker_verified

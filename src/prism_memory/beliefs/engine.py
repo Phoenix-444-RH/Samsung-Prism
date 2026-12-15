@@ -1,4 +1,5 @@
 from collections import defaultdict
+from datetime import datetime,timezone
 from prism_memory.ledger.episodes import canonical,digest
 from prism_memory.beliefs.math import confidence,compare
 SENSITIVE_TYPES={'relationship','value','policy'}
@@ -13,6 +14,7 @@ def project(episodes,at=None):
             series[key].append(e); registry[(e['user_id'],e['predicate'])].add(e['episode_id'])
     for key,es in sorted(series.items()):
         user,scope,sensitivity,predicate,value,typ=key
+        es=sorted(es,key=lambda e:e['observed_at'] or datetime.min.replace(tzinfo=timezone.utc))
         asof=at or max((e['observed_at'] for e in es if e['observed_at']),default=None)
         def make(items,ctx=None,status=None,until=None):
             a,b,c=confidence(items,at=asof); sources={e['source_class'] for e in items}; assertion=1 if c>=.5 else -1; supports=[e for e in items if e['polarity']==assertion]; correction=any(e['source_class']=='user_correction' and e['polarity']==-1 for e in items)
