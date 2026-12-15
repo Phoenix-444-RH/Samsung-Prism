@@ -1,0 +1,14 @@
+version: 0.1-offline
+scope: deterministic diagnostic, not official Tier A
+k: 5
+context_token_budget: 2000
+embedding: lexical_tfidf_fallback
+rrf_constant: 60
+reliability: {user_correction: 10, explicit_user: 8, user_action: 1, sensor_context: 0.5, ambient_speech: 0.3, llm_inferred: 0}
+half_life_days: {preference: 180, behavioural: 60, routine: 45}
+comparison_threshold: 0.8
+promotion_threshold: 0.7
+promotion_episodes: 3
+promotion_days: 2
+bootstrap_seed: 91
+dev_tuning: none; pre-registered prompt defaults; offline diagnostic only

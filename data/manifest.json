@@ -1,0 +1,12 @@
+{
+  "dev": {
+    "sha256": "0007d6970bb3b02d1905136fb66117c428d3ef42cbc9c626fef730b4ec762eaf",
+    "personas": 3,
+    "questions": 75
+  },
+  "test": {
+    "sha256": "318075b2a607d9ed49ebc36705144139fdc13831cc9cbdad7c8dcdfc4acab641",
+    "personas": 12,
+    "questions": 300
+  }
+}
