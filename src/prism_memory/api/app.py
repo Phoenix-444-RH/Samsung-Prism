@@ -1,6 +1,6 @@
 from __future__ import annotations
 from fastapi import FastAPI,Request,Header,HTTPException,Depends
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse,HTMLResponse
 from contextlib import asynccontextmanager
 from datetime import datetime,timezone
 from uuid import uuid4
@@ -34,12 +34,15 @@ def create_app(store=None):
         p=authenticate(authorization.removeprefix('Bearer ')) if authorization.startswith('Bearer ') else None
         if not p:raise HTTPException(401,'Invalid token')
         return p
+    def read_role(p):
+        if p.role not in ('owner','reader'):raise HTTPException(403,'Read role denied')
     def check(p,u,owner=False):
         if not p.can_user(u) or owner and not p.owner:raise HTTPException(403,'Access denied')
     def key(idempotency_key:str=Header(...,alias='Idempotency-Key')):
         if not idempotency_key.strip():raise HTTPException(422,'Idempotency key required')
         return idempotency_key
     def find(p,id):
+        read_role(p)
         b=store.lookup('beliefs',id,p.user_id,p.scopes,p.sensitivities)
         if not b or (not p.owner and (b['approval_status']!='approved' or b['epistemic_status']!='active')):raise HTTPException(404,'Memory not found')
         return b
@@ -71,14 +74,15 @@ def create_app(store=None):
         return {'ingested':store.ingest(obs,k,request.state.correlation)}
     @app.post('/v1/context/query')
     def context(q:Query,request:Request,p=Depends(auth)):
-        check(p,q.user_id);result=retrieve(store,p,q);result.update(request_id=str(uuid4()),correlation_id=request.state.correlation);return result
+        read_role(p);check(p,q.user_id);result=retrieve(store,p,q);result.update(request_id=str(uuid4()),correlation_id=request.state.correlation);return result
     @app.get('/v1/beliefs')
     def beliefs(user_id:str|None=None,as_of:datetime|None=None,p=Depends(auth)):
-        check(p,user_id or p.user_id)
+        read_role(p);check(p,user_id or p.user_id)
         if as_of:
             from prism_memory.ledger.episodes import episodes
             from prism_memory.beliefs.engine import project
             bs=project(episodes(store.get_events(p.user_id,p.scopes,p.sensitivities)),as_of)[0]
+            bs=[b for b in bs if (live:=store.lookup('beliefs',b['id'],p.user_id,p.scopes,p.sensitivities)) and live['approval_status']!='rejected' and (p.owner or live['approval_status']=='approved')]
         else:bs=store.scoped('beliefs',p.user_id,p.scopes,p.sensitivities)
         return {'memories':[b for b in bs if p.owner or b['approval_status']=='approved' and b['epistemic_status']=='active']}
     @app.get('/v1/memories/{id}')
@@ -98,7 +102,8 @@ def create_app(store=None):
     def erase(id:str,p=Depends(auth),k=Depends(key)):
         check(p,p.user_id,True);store.erase(p.user_id,find(p,id));return {'erased':True}
     @app.get('/v1/policies')
-    def policies(p=Depends(auth)):return {'policies':store.policies(p.user_id,p.scopes)}
+    def policies(p=Depends(auth)):
+        read_role(p);return {'policies':store.policies(p.user_id,p.scopes)}
     @app.put('/v1/policies')
     def policy_put(policy:Policy,p=Depends(auth),k=Depends(key)):
         check(p,policy.user_id,True)
@@ -107,4 +112,19 @@ def create_app(store=None):
     @app.get('/v1/questions')
     def questions(p=Depends(auth)):
         check(p,p.user_id,True);return {'questions':store.scoped('questions',p.user_id,p.scopes,p.sensitivities)}
+    @app.get('/demo',response_class=HTMLResponse,include_in_schema=False)
+    def dashboard():
+        return (Path(__file__).resolve().parents[3]/'dashboard/index.html').read_text(encoding='utf-8')
+    @app.get('/v1/demo/story')
+    def story(p=Depends(auth)):
+        check(p,p.user_id,True)
+        if p.user_id!='demo-persona' or not hasattr(app.state,'demo_story'):raise HTTPException(404,'Demo replay not available')
+        return {'story':app.state.demo_story}
+    @app.get('/v1/demo/benchmarks')
+    def benchmarks(p=Depends(auth)):
+        read_role(p)
+        root=Path(__file__).resolve().parents[3]/'results';runs=[]
+        for path in sorted(root.glob('*-offline-*.json')):
+            data=json.loads(path.read_text(encoding='utf-8'));runs.append({k:data[k] for k in ('run_id','scope','metrics','comparison','not_run')})
+        return {'runs':runs}
     return app

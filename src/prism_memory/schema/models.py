@@ -73,6 +73,11 @@ class Query(Strict):
     recorded_as_of: datetime | None = None
     context: dict[str,str] = Field(default_factory=dict)
     include_candidates: bool = False
+    @field_validator('as_of','recorded_as_of')
+    @classmethod
+    def aware_time(cls,v):
+        if v is not None and v.tzinfo is None:raise ValueError('timestamp must include timezone')
+        return v
 class Feedback(Strict):
     user_id: str
     memory_id: str

@@ -22,6 +22,7 @@ class Store:
         CREATE TABLE IF NOT EXISTS policies(user_id TEXT,id TEXT,scope TEXT,text TEXT,PRIMARY KEY(user_id,id));
         CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,user_id TEXT,correlation TEXT,at TEXT,action TEXT,payload TEXT);
         CREATE TABLE IF NOT EXISTS questions(user_id TEXT,scope TEXT,sensitivity TEXT,payload TEXT);
+        CREATE TABLE IF NOT EXISTS erased_events(user_id TEXT,event_hash TEXT,PRIMARY KEY(user_id,event_hash));
         CREATE TABLE IF NOT EXISTS tombstones(user_id TEXT,id TEXT,erased_at TEXT,PRIMARY KEY(user_id,id));
         CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY,user_id TEXT,action TEXT);
         CREATE TABLE IF NOT EXISTS quarantine(id TEXT PRIMARY KEY,user_id TEXT,scope TEXT,reason TEXT);
@@ -32,6 +33,7 @@ class Store:
     def log(self,user,correlation,action,payload):self.db.execute('INSERT INTO audit(user_id,correlation,at,action,payload) VALUES(?,?,?,?,?)',(user,correlation,now(),action,encode(payload)))
     def _write(self,o,key):
         payload=encode(o.model_dump(mode='json')); h=digest(payload)
+        if self.db.execute('SELECT 1 FROM erased_events WHERE user_id=? AND event_hash=?',(o.user_id,digest(o.event_id))).fetchone():raise PermissionError('erased event cannot be replayed')
         old=self.db.execute('SELECT hash FROM idempotency WHERE user_id=? AND key=?',(o.user_id,key)).fetchone()
         if old:
             if old[0]!=h:raise ValueError('idempotency key reused with different payload')
@@ -96,7 +98,9 @@ class Store:
         # Entire source events are removed conservatively; this may remove other facts from those events.
         with self.lock,self.db:
             evidence=self.scoped('evidence',user,[b['scope']],[b['sensitivity']]);ids=set(b['evidence_ids']);events={eid for e in evidence if e['id'] in ids for eid in e['source_event_ids']}
-            for eid in events:self.db.execute('DELETE FROM events WHERE user_id=? AND event_id=?',(user,eid))
+            for eid in events:
+                self.db.execute('INSERT OR IGNORE INTO erased_events VALUES(?,?)',(user,digest(eid)))
+                self.db.execute('DELETE FROM events WHERE user_id=? AND event_id=?',(user,eid))
             # Hash-only idempotency records are intentionally retained to block replays. No content is stored there.
             self.db.execute('DELETE FROM audit WHERE user_id=?',(user,));self.db.execute('DELETE FROM approvals WHERE user_id=? AND id=?',(user,b['id']));self.db.execute('INSERT OR IGNORE INTO tombstones VALUES(?,?,?)',(user,b['id'],now()));self.rebuild(user)
         self.db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
