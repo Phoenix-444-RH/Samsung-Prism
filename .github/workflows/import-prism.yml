@@ -1,0 +1,46 @@
+name: Import verified PRISM release
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: prism-source-import
+  cancel-in-progress: false
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Import original Git history without rewriting main
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -f .prism-import/bundle.b64 ]]; then
+            echo "Verified release has already been imported."
+            exit 0
+          fi
+          expected=098023eb64935cef5db726889f4dacf1b65799bf
+          expected_tree=4842b125ad06d07ccea7409f70c3958627b0cd8e
+          base=$(git rev-parse HEAD)
+          bundle=$(mktemp)
+          trap 'rm -f "$bundle"' EXIT
+          base64 -d .prism-import/bundle.b64 > "$bundle"
+          echo "27132b5bdb3adaa440912370a098a85a7ea355e7e8dcf7f8f1ac21f8c1947db3  $bundle" | sha256sum -c -
+          git bundle verify "$bundle"
+          git fetch "$bundle" refs/heads/main
+          test "$(git rev-parse FETCH_HEAD)" = "$expected"
+          test "$(git rev-parse "$expected^{tree}")" = "$expected_tree"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git read-tree "$expected"
+          git checkout "$base" -- .github/workflows/import-prism.yml
+          git diff --cached --exit-code "$expected" -- . ':!.github/workflows/import-prism.yml'
+          tree=$(git write-tree)
+          commit=$(git commit-tree "$tree" -p "$base" -p "$expected" -m "Import verified PRISM Memory release with original research history")
+          git push origin "$commit:refs/heads/main"
+          echo "Imported original release $expected into main as $commit"
