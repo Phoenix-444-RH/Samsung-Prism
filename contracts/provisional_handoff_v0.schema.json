@@ -1,0 +1,238 @@
+{
+  "$defs": {
+    "Claim": {
+      "additionalProperties": false,
+      "properties": {
+        "predicate": {
+          "maxLength": 160,
+          "minLength": 1,
+          "title": "Predicate",
+          "type": "string"
+        },
+        "value": {
+          "title": "Value"
+        },
+        "memory_type": {
+          "default": "behavioural",
+          "enum": [
+            "episodic",
+            "semantic",
+            "spatial",
+            "preference",
+            "behavioural",
+            "procedural",
+            "routine",
+            "relationship",
+            "value",
+            "world_belief",
+            "decision",
+            "policy",
+            "working"
+          ],
+          "title": "Memory Type",
+          "type": "string"
+        },
+        "polarity": {
+          "default": 1,
+          "enum": [
+            -1,
+            1
+          ],
+          "title": "Polarity",
+          "type": "integer"
+        },
+        "source_class": {
+          "default": "sensor_context",
+          "enum": [
+            "user_correction",
+            "explicit_user",
+            "user_action",
+            "sensor_context",
+            "ambient_speech",
+            "llm_inferred"
+          ],
+          "title": "Source Class",
+          "type": "string"
+        },
+        "quality": {
+          "anyOf": [
+            {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Quality"
+        },
+        "quote": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Quote"
+        },
+        "supersede": {
+          "default": false,
+          "title": "Supersede",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "predicate",
+        "value"
+      ],
+      "title": "Claim",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "event_id": {
+      "maxLength": 200,
+      "minLength": 1,
+      "title": "Event Id",
+      "type": "string"
+    },
+    "user_id": {
+      "maxLength": 100,
+      "minLength": 1,
+      "title": "User Id",
+      "type": "string"
+    },
+    "recording_id": {
+      "maxLength": 200,
+      "minLength": 1,
+      "title": "Recording Id",
+      "type": "string"
+    },
+    "media_start_s": {
+      "minimum": 0,
+      "title": "Media Start S",
+      "type": "number"
+    },
+    "duration_s": {
+      "exclusiveMinimum": 0,
+      "maximum": 30,
+      "title": "Duration S",
+      "type": "number"
+    },
+    "recording_start": {
+      "anyOf": [
+        {
+          "format": "date-time",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Recording Start"
+    },
+    "activity": {
+      "default": "unknown",
+      "title": "Activity",
+      "type": "string"
+    },
+    "place": {
+      "default": "unknown",
+      "title": "Place",
+      "type": "string"
+    },
+    "context": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "title": "Context",
+      "type": "object"
+    },
+    "signals": {
+      "additionalProperties": true,
+      "title": "Signals",
+      "type": "object"
+    },
+    "unavailable": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "title": "Unavailable",
+      "type": "object"
+    },
+    "quality": {
+      "anyOf": [
+        {
+          "maximum": 1,
+          "minimum": 0,
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Quality"
+    },
+    "claims": {
+      "items": {
+        "$ref": "#/$defs/Claim"
+      },
+      "title": "Claims",
+      "type": "array"
+    },
+    "text": {
+      "default": "",
+      "title": "Text",
+      "type": "string"
+    },
+    "raw_reference": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Raw Reference"
+    },
+    "consent_scope": {
+      "default": "general",
+      "title": "Consent Scope",
+      "type": "string"
+    },
+    "sensitivity": {
+      "default": "general",
+      "enum": [
+        "general",
+        "private",
+        "sensitive"
+      ],
+      "title": "Sensitivity",
+      "type": "string"
+    },
+    "consent": {
+      "default": false,
+      "title": "Consent",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "event_id",
+    "user_id",
+    "recording_id",
+    "media_start_s",
+    "duration_s"
+  ],
+  "title": "PROVISIONAL Worklet 2 observation; not official Worklet 1 contract",
+  "type": "object"
+}

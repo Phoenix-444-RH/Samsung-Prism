@@ -1,0 +1,6 @@
+// PROVISIONAL, written by Worklet 2, not the official contract.
+syntax = "proto3";
+package prism.worklet2.provisional.v0;
+import "google/protobuf/struct.proto";
+// JSON envelope preserves exact nulls, timestamps and open predicate values.
+message ProvisionalHandoff { google.protobuf.Struct observation = 1; }

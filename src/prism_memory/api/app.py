@@ -1,0 +1,110 @@
+from __future__ import annotations
+from fastapi import FastAPI,Request,Header,HTTPException,Depends
+from fastapi.responses import JSONResponse
+from contextlib import asynccontextmanager
+from datetime import datetime,timezone
+from uuid import uuid4
+from pathlib import Path
+import os,json
+from prism_memory.storage.store import Store
+from prism_memory.schema.models import Observation,Message,Query,Feedback,Approval,Policy,Claim
+from prism_memory.policy.access import authenticate
+from prism_memory.agent.write import write_handoff
+from prism_memory.retrieval.search import retrieve
+from prism_memory.llm.client import Client,RealLLMUnavailable
+from google.protobuf.struct_pb2 import Struct
+from google.protobuf import descriptor_pb2,descriptor_pool,message_factory,json_format
+
+def parse_proto(data):
+    # Construct the provisional message from the same descriptor as contracts/*.proto.
+    p=descriptor_pb2.FileDescriptorProto(name='prism_worklet2_provisional.proto',package='prism.worklet2.provisional.v0',syntax='proto3',dependency=['google/protobuf/struct.proto']);m=p.message_type.add(name='ProvisionalHandoff');m.field.add(name='observation',number=1,label=1,type=11,type_name='.google.protobuf.Struct');pool=descriptor_pool.DescriptorPool();pool.AddSerializedFile(Struct.DESCRIPTOR.file.serialized_pb);pool.Add(p);cls=message_factory.GetMessageClass(pool.FindMessageTypeByName('prism.worklet2.provisional.v0.ProvisionalHandoff'));obj=cls.FromString(data);return json_format.MessageToDict(obj.observation)
+
+def create_app(store=None):
+    if store is None:
+        path=Path(os.getenv('PRISM_DB','runtime/prism.sqlite'));path.parent.mkdir(parents=True,exist_ok=True);store=Store(path)
+    app=FastAPI(title='PRISM Memory',version='1.0.0');app.state.store=store;app.state.requests=0
+    @app.middleware('http')
+    async def correlation(request,call_next):
+        request.state.correlation=request.headers.get('X-Correlation-ID') or str(uuid4());app.state.requests+=1;response=await call_next(request);response.headers['X-Correlation-ID']=request.state.correlation;return response
+    @app.exception_handler(PermissionError)
+    async def denied(r,e):return JSONResponse(status_code=403,content={'detail':str(e)})
+    @app.exception_handler(ValueError)
+    async def invalid(r,e):return JSONResponse(status_code=422,content={'detail':str(e)})
+    def auth(authorization:str=Header(default='')):
+        p=authenticate(authorization.removeprefix('Bearer ')) if authorization.startswith('Bearer ') else None
+        if not p:raise HTTPException(401,'Invalid token')
+        return p
+    def check(p,u,owner=False):
+        if not p.can_user(u) or owner and not p.owner:raise HTTPException(403,'Access denied')
+    def key(idempotency_key:str=Header(...,alias='Idempotency-Key')):
+        if not idempotency_key.strip():raise HTTPException(422,'Idempotency key required')
+        return idempotency_key
+    def find(p,id):
+        b=store.lookup('beliefs',id,p.user_id,p.scopes,p.sensitivities)
+        if not b or (not p.owner and (b['approval_status']!='approved' or b['epistemic_status']!='active')):raise HTTPException(404,'Memory not found')
+        return b
+    @app.get('/healthz')
+    def health():return {'status':'ok','schema_version':'1.0','retrieval_backend':'lexical fallback','authorization':'not_determined_by_memory'}
+    @app.get('/v1/metrics')
+    def metrics(p=Depends(auth)):return {'requests':app.state.requests,'retrieval_backend':'lexical fallback'}
+    @app.post('/v1/ingest/handoff')
+    async def handoff(request:Request,p=Depends(auth),k=Depends(key)):
+        ct=request.headers.get('content-type','').split(';')[0]
+        try: data=parse_proto(await request.body()) if ct=='application/x-protobuf' else await request.json()
+        except Exception as e:raise HTTPException(422,'Malformed handoff') from e
+        return {'ingested':write_handoff(store,data,p,k,request.state.correlation),'schema_version':'1.0'}
+    @app.post('/v1/ingest/message')
+    def message(m:Message,request:Request,p=Depends(auth),k=Depends(key)):
+        check(p,m.user_id,True)
+        if not m.consent or not p.can_write(m.consent_scope,m.sensitivity):raise PermissionError('consent or scope denied')
+        claims=m.claims
+        if not claims:
+            try:claims=Client().extract(m.text)
+            except RealLLMUnavailable as e:
+                with store.lock,store.db:store.db.execute('INSERT OR REPLACE INTO quarantine VALUES(?,?,?,?)',(m.event_id,m.user_id,m.consent_scope,str(e)[:500]))
+                raise HTTPException(503,'Real LLM unavailable; extraction quarantined')
+        for c in claims:
+            if c.memory_type=='policy':raise PermissionError('use authenticated policy endpoint')
+            if not c.quote or c.quote not in m.text:raise HTTPException(422,'Claim must quote source verbatim')
+            c.source_class='explicit_user';c.quality=1
+        obs=Observation(event_id=m.event_id,user_id=m.user_id,recording_id=m.event_id,media_start_s=0,duration_s=30,recording_start=m.occurred_at,claims=claims,quality=1,text=m.text,channel='authenticated_user',consent=m.consent,consent_scope=m.consent_scope,sensitivity=m.sensitivity)
+        return {'ingested':store.ingest(obs,k,request.state.correlation)}
+    @app.post('/v1/context/query')
+    def context(q:Query,request:Request,p=Depends(auth)):
+        check(p,q.user_id);result=retrieve(store,p,q);result.update(request_id=str(uuid4()),correlation_id=request.state.correlation);return result
+    @app.get('/v1/beliefs')
+    def beliefs(user_id:str|None=None,as_of:datetime|None=None,p=Depends(auth)):
+        check(p,user_id or p.user_id)
+        if as_of:
+            from prism_memory.ledger.episodes import episodes
+            from prism_memory.beliefs.engine import project
+            bs=project(episodes(store.get_events(p.user_id,p.scopes,p.sensitivities)),as_of)[0]
+        else:bs=store.scoped('beliefs',p.user_id,p.scopes,p.sensitivities)
+        return {'memories':[b for b in bs if p.owner or b['approval_status']=='approved' and b['epistemic_status']=='active']}
+    @app.get('/v1/memories/{id}')
+    def memory(id:str,p=Depends(auth)):return find(p,id)
+    @app.get('/v1/memories/{id}/why')
+    def why(id:str,p=Depends(auth)):
+        b=find(p,id);return {'memory':b,'evidence':[store.lookup('evidence',eid,p.user_id,p.scopes,p.sensitivities) for eid in b['evidence_ids']]}
+    @app.post('/v1/feedback')
+    def feedback(f:Feedback,request:Request,p=Depends(auth),k=Depends(key)):
+        check(p,f.user_id,True);b=find(p,f.memory_id);claims=[Claim(predicate=b['predicate'],value=b['value'],memory_type=b['memory_type'],source_class='user_correction',polarity=1 if f.action=='confirm' else -1,quality=1)]
+        if f.action=='correct' and f.value is not None and f.value!=b['value']:claims.append(Claim(predicate=b['predicate'],value=f.value,memory_type=b['memory_type'],source_class='user_correction',quality=1))
+        o=Observation(event_id=f.event_id,user_id=f.user_id,recording_id=f.event_id,recording_start=f.occurred_at,media_start_s=0,duration_s=30,claims=claims,channel='authenticated_user',quality=1,consent=True,consent_scope=b['scope'],sensitivity=b['sensitivity']);return {'ingested':store.ingest(o,k,request.state.correlation)}
+    @app.post('/v1/memories/{id}/approval')
+    def approve(id:str,a:Approval,p=Depends(auth),k=Depends(key)):
+        check(p,a.user_id,True);find(p,id);store.approve(p.user_id,id,a.approve);return {'approved':a.approve}
+    @app.delete('/v1/memories/{id}')
+    def erase(id:str,p=Depends(auth),k=Depends(key)):
+        check(p,p.user_id,True);store.erase(p.user_id,find(p,id));return {'erased':True}
+    @app.get('/v1/policies')
+    def policies(p=Depends(auth)):return {'policies':store.policies(p.user_id,p.scopes)}
+    @app.put('/v1/policies')
+    def policy_put(policy:Policy,p=Depends(auth),k=Depends(key)):
+        check(p,policy.user_id,True)
+        if policy.scope not in p.scopes:raise PermissionError('scope denied')
+        store.policy_put(policy);return {'stored':True,'authorization':'not_determined_by_memory'}
+    @app.get('/v1/questions')
+    def questions(p=Depends(auth)):
+        check(p,p.user_id,True);return {'questions':store.scoped('questions',p.user_id,p.scopes,p.sensitivities)}
+    return app
