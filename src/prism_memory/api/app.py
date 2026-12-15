@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime,timezone
 from uuid import uuid4
 from pathlib import Path
-import os,json
+import os,json,sqlite3
 from prism_memory.storage.store import Store
 from prism_memory.schema.models import Observation,Message,Query,Feedback,Approval,Policy,Claim
 from prism_memory.policy.access import authenticate
@@ -47,7 +47,15 @@ def create_app(store=None):
         if not b or (not p.owner and (b['approval_status']!='approved' or b['epistemic_status']!='active')):raise HTTPException(404,'Memory not found')
         return b
     @app.get('/healthz')
-    def health():return {'status':'ok','schema_version':'1.0','retrieval_backend':'lexical fallback','authorization':'not_determined_by_memory'}
+    def health():
+        try:
+            with store.lock:
+                store.db.execute('SELECT 1 FROM beliefs LIMIT 1').fetchone()
+        except sqlite3.Error:
+            return JSONResponse(status_code=503,content={'status':'unavailable'})
+        result={'status':'ok','schema_version':'1.0','retrieval_backend':'lexical fallback','authorization':'not_determined_by_memory'}
+        if getattr(app.state,'hosted_demo',False):result.update(mode='synthetic-demo',storage='ephemeral')
+        return result
     @app.get('/v1/metrics')
     def metrics(p=Depends(auth)):return {'requests':app.state.requests,'retrieval_backend':'lexical fallback'}
     @app.post('/v1/ingest/handoff')

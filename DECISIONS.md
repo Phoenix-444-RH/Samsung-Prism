@@ -6,3 +6,5 @@
 - Deterministic tests use seeded simulation instead of Hypothesis because package installation was blocked. Streamlit code is supplied but not tested; API-served HTML dashboard is the usable fallback. Qdrant outbox rows are persisted but no vector consumer is implemented.
 - Erasure conservatively removes whole supporting source events; related facts sharing those events may also disappear. Historical reads respect current approval, and erased event IDs cannot be replayed under a different key. No claim of physical secure erase across filesystem backups.
 - Literature is official abstract-level verification, not full-paper novelty review. No vendor scores used.
+
+- Render demo: use one Python worker, bounded numerical threads, and a generated secret token. Recreate synthetic memory on process startup because the free instance has no persistent disk. Do not change the frozen research configuration or results. Render health checks recover unhealthy instances; an external monitor can keep the service warm but cannot prevent quota exhaustion or maintenance.

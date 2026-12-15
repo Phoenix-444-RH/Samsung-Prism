@@ -55,3 +55,7 @@ For normal local serving set `PRISM_CLIENT_TOKENS` to a JSON mapping of tokens t
 - Official Worklet 1 field names unknown: do not substitute this provisional contract for the real one.
 
 Read `STATUS.md`, `DECISIONS.md`, `HUMAN_TODO.md`, and `docs/NOVELTY.md` before faculty review.
+
+## Render deployment
+
+See [docs/RENDER_DEPLOYMENT.md](docs/RENDER_DEPLOYMENT.md) for the free-tier Blueprint, token configuration, restart behavior, and external keep-alive monitor. This hosted mode is synthetic-only and ephemeral; do not use real persona data. The Render service is not yet deployed.
