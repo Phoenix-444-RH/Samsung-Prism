@@ -1,0 +1,30 @@
+{
+  "python": "3.13.5 (main, Jul 15 2026, 20:25:40) [GCC 14.2.0]",
+  "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+  "cpu_count": 5,
+  "sqlite": "3.46.1",
+  "fts5": true,
+  "disk_free": 32027701248,
+  "packages": {
+    "fastapi": "0.128.2",
+    "pydantic": "2.13.5",
+    "typer": "0.26.3",
+    "pytest": "9.0.2",
+    "numpy": "2.3.5",
+    "scipy": "1.17.0",
+    "scikit-learn": "1.8.0",
+    "httpx": "0.28.1",
+    "uvicorn": "0.48.0",
+    "PyYAML": "6.0.3",
+    "protobuf": "6.33.6",
+    "torch": "2.10.0+cpu",
+    "hypothesis": null,
+    "qdrant-client": null,
+    "langgraph": null,
+    "streamlit": null,
+    "sentence-transformers": null
+  },
+  "llm": "unreachable",
+  "network": "DNS failure",
+  "gpu": "not verified"
+}

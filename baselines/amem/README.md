@@ -1,0 +1,2 @@
+# A-MEM — NOT RUN
+Target: https://github.com/WujiangXu/A-mem-sys at `f303dfc71e07bdc787f4bc135d4cea328ae30e99`. Network DNS blocked clone and dependencies; no real endpoint. Use a separate uv environment and a subprocess per history. Verify installed source methods and pinned commit, use OpenAI-compatible backend, preserve original time/source IDs, count analysis errors, disable Chroma telemetry, implement JSONL `reset/add/search/stats`, and pass a real five-item smoke test. Not a runnable adapter; no published score copied into comparison.

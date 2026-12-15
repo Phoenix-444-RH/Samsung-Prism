@@ -1,0 +1,20 @@
+# PROVISIONAL: Worklet 2, not the official contract
+mapping:
+  event_id: event_id
+  user_id: user_id
+  recording_id: recording_id
+  media_start_s: media_start_s
+  duration_s: duration_s
+  recording_start: recording_start
+  activity: activity
+  place: place
+  context: context
+  signals: signals
+  unavailable: unavailable
+  quality: quality
+  claims: claims
+  text: text
+  raw_reference: raw_reference
+  consent_scope: consent_scope
+  sensitivity: sensitivity
+  consent: consent

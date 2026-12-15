@@ -1,0 +1,24 @@
+# Literature survey (abstract-level verification, 15 Dec 2026)
+The following 16 records were opened at their official arXiv abstract pages; titles, authors, and identifiers verified. This is an abstract-level review, not a claim to have read all full texts. No published scores are used in our measured comparison.
+
+| Paper and authors | Role in PRISM |
+|---|---|
+| [When Does Belief-Based Agent Memory Help? Reliability-Conditional Updating and Provenance-Capped Poisoning Defense](https://arxiv.org/abs/2606.22030) — Pranav Singh | Nous uses closed-form belief updating and reliability/provenance; Bayesian confidence is not our novelty. |
+| [PreCoMem: Predictive Cognitive Memory for Self-Evolving Long-Term Dialogue Agents](https://arxiv.org/abs/2610.29467) — Jian Zhong, Zeyu Liu, Pingchuan Cao, Rongduo Han, Shunye Tang, Guohuan Xie, Mingyuan Qin, Ran Ji, Xiao Liang, Wei Wang, Haining Zhang | Consolidation separates transient noise and genuine drift. |
+| [GAPMem: Boundary-First Graph-Constrained Preference Memory Formation for Personalized LLM Agents](https://arxiv.org/abs/2612.05422) — Tao Yu, Deliang Wen, Ke Sun, Yu Wang | Evidence-linked applicability boundaries and pre-ranking filtering already exist. |
+| [HabitusMem: Belief Memory over Evolving User Preferences for LLM Agents](https://arxiv.org/abs/2611.25855) — Yifan Lu, Gaoyang Guo, Wen Chen, Ziyun Zou, Jian Wu, Han Zhu, Imran Razzak | Models changing preferences as scoped beliefs. |
+| [CALM: Conflict-Aware Lifecycle Memory Governance for Long-Horizon Language Agents](https://arxiv.org/abs/2610.38573) — Chang Li, Xianhao Ou, Xinyan Ma, Hao Li, Haoyuan Xu, Jiafeng Liang, Xiaohan Wang, Jiajun Chai, Guojun Yin, Ming Liu | Separates persistence from admission and temporal validity. |
+| [MMA: Multimodal Memory Agent](https://arxiv.org/abs/2602.16493) — Yihao Lu, Wanru Cheng, Zeyu Zhang, Hao Tang | Multimodal reliability, decay, conflict and abstention already covered. |
+| [CAPTURE: Disentangling Preference Drift from Memory Poisoning in Personalized LLM Agents](https://arxiv.org/abs/2609.02265) — S M Asif Hossain, Ruksat Khan Shayoni, Md Kishor Morol | Models drift/poisoning and uncertainty-triggered clarification. |
+| [SensorPersona: An LLM-Empowered System for Continual Persona Extraction from Longitudinal Mobile Sensor Streams](https://arxiv.org/abs/2604.06204) — Bufang Yang, Lilin Xu, Yixuan Li, Kaiwei Liu, Xiaofan Jiang, Zhenyu Yan | Demonstrates persona extraction beyond dialogue, using sensor streams. |
+| [When Personal Memory Has No Single Answer: Evaluating LLM Agents under Irreducible Conflict](https://arxiv.org/abs/2608.13921) — Lu Yang, Shusheng Xu, Zhuoran Li, Tongkai Yang, Longbo Huang | TANGLE emphasizes underdetermination and clarification. |
+| [Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks](https://arxiv.org/abs/2005.11401) — Patrick Lewis, Ethan Perez, Aleksandra Piktus, Fabio Petroni, Vladimir Karpukhin, Naman Goyal, Heinrich Küttler, Mike Lewis, Wen-tau Yih, Tim Rocktäschel, Sebastian Riedel, Douwe Kiela | Foundation for RAG; retrieval itself is not novel. |
+| [MemGPT: Towards LLMs as Operating Systems](https://arxiv.org/abs/2310.08560) — Charles Packer, Sarah Wooders, Kevin Lin, Vivian Fang, Shishir G. Patil, Ion Stoica, Joseph E. Gonzalez | Tiered external memory management. |
+| [Mem0: Building Production-Ready AI Agents with Scalable Long-Term Memory](https://arxiv.org/abs/2504.19413) — Prateek Chhikara, Dev Khant, Saket Aryan, Taranjeet Singh, Deshraj Yadav | Extraction and consolidation baseline. |
+| [A-MEM: Agentic Memory for LLM Agents](https://arxiv.org/abs/2502.12110) — Wujiang Xu, Zujie Liang, Kai Mei, Hang Gao, Juntao Tan, Yongfeng Zhang | Agentic note linking and updating baseline. |
+| [Zep: A Temporal Knowledge Graph Architecture for Agent Memory](https://arxiv.org/abs/2501.13956) — Preston Rasmussen, Pavlo Paliychuk, Travis Beauvais, Jack Ryan, Daniel Chalef | Time-aware graph memory. |
+| [LongMemEval: Benchmarking Chat Assistants on Long-Term Interactive Memory](https://arxiv.org/abs/2410.10813) — Di Wu, Hongwei Wang, Wenhao Yu, Yuwei Zhang, Kai-Wei Chang, Dong Yu | Conversational memory evaluation and abstention. |
+| [Evaluating Very Long-Term Conversational Memory of LLM Agents](https://arxiv.org/abs/2402.17753) — Adyasha Maharana, Dong-Ho Lee, Sergey Tulyakov, Mohit Bansal, Francesco Barbieri, Yuwei Fang | LoCoMo dialogue and temporal memory evaluation. |
+
+## Limits
+No full-text priority search or formal claim-level prior-art audit has been completed. The Nous abstract specifically describes LoCoMo rather than establishing a LongMemEval result. Full-text verification, checking supplemental methods and wider literature are required before submitting novelty claims.

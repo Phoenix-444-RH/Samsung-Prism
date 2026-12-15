@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: prism-memory
+    runtime: python
+    plan: free
+    region: singapore
+    branch: main
+    buildCommand: pip install -r requirements-render.txt && pip install --no-deps -e .
+    startCommand: python -m prism_memory.render_host
+    healthCheckPath: /healthz
+    autoDeployTrigger: commit
+    envVars:
+      - key: PYTHON_VERSION
+        value: '3.13.5'
+      - key: PRISM_DEMO_TOKEN
+        generateValue: true
+      - key: PYTHONUNBUFFERED
+        value: '1'
+      - key: OPENBLAS_NUM_THREADS
+        value: '1'
+      - key: OMP_NUM_THREADS
+        value: '1'
+      - key: MKL_NUM_THREADS
+        value: '1'
+      - key: API_SPEND_LIMIT_USD
+        value: '0'

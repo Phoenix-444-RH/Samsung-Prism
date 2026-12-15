@@ -1,0 +1,2 @@
+def infer(beliefs):
+    return [{'memory_id':b['id'],'kind':b['memory_type'],'statement':b['statement'],'supporting_evidence_ids':b['supporting_evidence_ids'],'contradicting_evidence_ids':b['contradicting_evidence_ids'],'confidence':b['confidence'],'exceptions':b['exceptions'],'explanation':f"{len(b['supporting_evidence_ids'])} supporting and {len(b['contradicting_evidence_ids'])} contradicting episodes; confidence from ledger, not LLM."} for b in beliefs if b['memory_type'] in ('behavioural','routine','preference','spatial','relationship')]

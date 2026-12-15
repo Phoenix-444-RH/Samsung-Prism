@@ -1,0 +1,12 @@
+/mnt/data/PRISM-Memory/results/test-offline-ce798b8733.json
+{
+  "best_baseline": "hybrid",
+  "gain_percentage_points": 17.708333333333336,
+  "relative_gain_percent": 24.637681159420293,
+  "ci95_percentage_points": [
+    14.583333333333334,
+    20.833333333333336
+  ],
+  "mcnemar_p": 0.002315700054168701,
+  "wording": "improves"
+}

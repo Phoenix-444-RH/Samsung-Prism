@@ -1,0 +1,4 @@
+# Mem0 OSS — NOT RUN
+Target pin: `mem0ai[nlp]==2.2.1`; separate environment to avoid protobuf conflicts. No package download/LLM endpoint in the build environment; no adapter reproduction or API verification against installed version. `install.log` records DNS failure.
+
+After access is restored: create a separate `uv venv --python 3.12 .venv`; `uv pip install --python .venv/Scripts/python.exe "mem0ai[nlp]==2.2.1" fastembed spacy "protobuf<7"`; download `en_core_web_sm` within that environment. Verify installed APIs against MASTER_PROMPT.md, disable telemetry, configure local Qdrant path per run and the same LLM/embedder. Implement JSONL `reset/add/search/stats`, retain source episode IDs, and pass a real five-item smoke test before comparing. This folder is a reproduction checklist, not a runnable adapter.

@@ -1,0 +1,27 @@
+INFO:     Started server process [3040]
+INFO:     Waiting for application startup.
+INFO:     Application startup complete.
+INFO:     Uvicorn running on http://0.0.0.0:45889 (Press CTRL+C to quit)
+INFO:     127.0.0.1:34600 - "GET /healthz HTTP/1.1" 200 OK
+INFO:     127.0.0.1:34616 - "GET / HTTP/1.1" 307 Temporary Redirect
+INFO:     127.0.0.1:34618 - "GET /demo HTTP/1.1" 200 OK
+INFO:     127.0.0.1:34626 - "GET /v1/demo/story HTTP/1.1" 200 OK
+Startup 1 : health, dashboard and authenticated story passed; story length 8
+INFO:     Shutting down
+INFO:     Waiting for application shutdown.
+INFO:     Application shutdown complete.
+INFO:     Finished server process [3040]
+INFO:     Started server process [3054]
+INFO:     Waiting for application startup.
+INFO:     Application startup complete.
+INFO:     Uvicorn running on http://0.0.0.0:45889 (Press CTRL+C to quit)
+INFO:     127.0.0.1:55940 - "GET /healthz HTTP/1.1" 200 OK
+INFO:     127.0.0.1:55948 - "GET / HTTP/1.1" 307 Temporary Redirect
+INFO:     127.0.0.1:55962 - "GET /demo HTTP/1.1" 200 OK
+INFO:     127.0.0.1:55964 - "GET /v1/demo/story HTTP/1.1" 200 OK
+Startup 2 : health, dashboard and authenticated story passed; story length 8
+INFO:     Shutting down
+INFO:     Waiting for application shutdown.
+INFO:     Application shutdown complete.
+INFO:     Finished server process [3054]
+Process restart: canonical story reconstructed; same configured secret still works.
