@@ -12,6 +12,7 @@ def client(monkeypatch):
         "reader":{"user_id":"demo-persona","role":"reader","scopes":["general"],"sensitivities":["general"]}}))
     monkeypatch.delenv("GEMINI_API_KEY",raising=False)
     monkeypatch.delenv("PRISM_GEMINI_ENABLED",raising=False)
+    monkeypatch.setenv("PRISM_MODEL_PROVIDER","gemini")
     store=Store(":memory:")
     with TestClient(create_app(store)) as c:
         yield c
@@ -370,3 +371,88 @@ def test_probe_reports_real_backup_model(client,monkeypatch):
     assert result["state"]=="completed" and result["verified"]
     assert result["model"]=="gemini-3.5-flash-lite" and result["fallback_used"]
     assert result["configured_model"]=="gemini-flash-latest" and result["attempts"]==2
+
+
+@pytest.fixture
+def groq_config(monkeypatch):
+    monkeypatch.setenv("PRISM_MODEL_PROVIDER","groq")
+    monkeypatch.setenv("PRISM_GROQ_ENABLED","true")
+    monkeypatch.setenv("PRISM_GROQ_MODEL","openai/gpt-oss-20b")
+    monkeypatch.setenv("GROQ_API_KEY","controlled-test-not-a-real-key")
+    monkeypatch.setattr(wb,"_calls",wb.deque())
+    monkeypatch.setattr(wb,"_verified_groq_model",None)
+    monkeypatch.setattr(wb.time,"sleep",lambda _:None)
+
+def test_groq_transport_strict_schema_and_private_reasoning(groq_config,monkeypatch):
+    import httpx
+    sent=[]
+    class FakeClient:
+        def __init__(self,**kw):
+            assert kw["follow_redirects"] is False
+        def __enter__(self):return self
+        def __exit__(self,*a):pass
+        def post(self,url,headers,json):
+            sent.append(json)
+            assert url=="https://api.groq.com/openai/v1/chat/completions"
+            assert headers["Authorization"]=="Bearer controlled-test-not-a-real-key"
+            assert json["model"]=="openai/gpt-oss-20b"
+            assert json["include_reasoning"] is False and json["reasoning_effort"]=="low"
+            assert "tools" not in json
+            return httpx.Response(200,json={"choices":[{"finish_reason":"stop","message":{"content":'{"ok":true}',"reasoning":"private"}}]})
+    monkeypatch.setattr(wb.httpx,"Client",FakeClient)
+    result=wb.selected_provider_json("test",{},wb.ProbeResult.model_json_schema())
+    assert result=={"ok":True}
+    assert wb.active_model_status()["connection_verified"]
+    assert sent[0]["response_format"]["json_schema"]["strict"] is True
+    assert sent[0]["response_format"]["json_schema"]["schema"]["additionalProperties"] is False
+    schema=wb.strict_groq_schema(wb.ModelAdvice.model_json_schema())
+    assert set(schema["required"])==set(schema["properties"])
+    assert schema["properties"]["decision_status"]["enum"]
+    assert len(wb._calls)==1
+
+def test_groq_advisory_keeps_evidence_and_authority(client,monkeypatch,groq_config):
+    def controlled(instruction,data,schema):
+        assert schema["title"]=="ModelAdvice"
+        assert data["memories"]==[]
+        return wb.GeminiResult(model_advice(),"openai/gpt-oss-20b","openai/gpt-oss-20b",1)
+    monkeypatch.setattr(wb,"groq_json",controlled)
+    monkeypatch.setattr(wb,"gemini_json",lambda *a:pytest.fail("Must not cross providers"))
+    r=client.get("/v1/workbench/status",headers=h()).json()
+    assert r["model_provider"]["provider"]=="groq"
+    r=client.post("/v1/workbench/reason",json={"user_id":"demo-persona","question":"study","allow_external":True},headers=h())
+    assert r.status_code==200,r.text
+    m=r.json()["model_assistance"]
+    assert m["state"]=="completed" and m["provider"]=="groq"
+    assert m["model"]=="openai/gpt-oss-20b" and m["output"]["reasoning"]
+    assert m["requires_action_approval"] and m["supporting_memories"]==[]
+    r=client.post("/v1/workbench/reason",json={"user_id":"demo-persona","question":"study","allow_external":False},headers=h())
+    assert r.json()["model_assistance"]["state"]=="not_requested"
+
+@pytest.mark.parametrize("code",[401,403,429,503])
+def test_groq_error_limits_and_no_cross_provider(groq_config,monkeypatch,code):
+    import httpx
+    from fastapi import HTTPException
+    class FakeClient:
+        def __init__(self,**kw):pass
+        def __enter__(self):return self
+        def __exit__(self,*a):pass
+        def post(self,*a,**kw):return httpx.Response(code,json={"error":{"message":"do not expose upstream body"}})
+    monkeypatch.setattr(wb.httpx,"Client",FakeClient)
+    monkeypatch.setattr(wb,"gemini_json",lambda *a:pytest.fail("Must not cross providers"))
+    with pytest.raises(HTTPException) as e:
+        wb.selected_provider_json("test",{},wb.ProbeResult.model_json_schema())
+    assert e.value.status_code==code and "do not expose" not in e.value.detail
+    assert len(wb._calls)==(2 if code==503 else 1)
+
+def test_groq_extraction_uses_json_object_mode(groq_config,monkeypatch):
+    import httpx
+    class FakeClient:
+        def __init__(self,**kw):pass
+        def __enter__(self):return self
+        def __exit__(self,*a):pass
+        def post(self,url,headers,json):
+            assert json["response_format"]=={"type":"json_object"}
+            assert "ExtractionResult" in json["messages"][0]["content"]
+            return httpx.Response(200,json={"choices":[{"finish_reason":"stop","message":{"content":'{"claims":[]}'}}]})
+    monkeypatch.setattr(wb.httpx,"Client",FakeClient)
+    assert wb.groq_json("test",{},wb.ExtractionResult.model_json_schema())=={"claims":[]}
