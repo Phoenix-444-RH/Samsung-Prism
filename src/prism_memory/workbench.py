@@ -83,13 +83,35 @@ class ExtractionResult(Strict):
 
 def model_status():
     model = os.getenv("PRISM_GEMINI_MODEL", "gemini-3.5-flash").strip()
+    fallback = os.getenv("PRISM_GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite").strip()
+    if fallback == model:
+        fallback = ""
     key_present = bool(os.getenv("GEMINI_API_KEY", "").strip())
     enabled = os.getenv("PRISM_GEMINI_ENABLED", "").lower() in ("1", "true", "yes")
     return {"provider": "gemini", "model": model, "configured": key_present,
             "enabled": key_present and enabled, "requires_request_consent": True,
             "scope": "synthetic-demo-only", "rate_limit": "per-process, not a billing cap",
-            "connection_verified": key_present and enabled and _verified_model == model,
-            "read_timeout_seconds": 75, "retry_policy": "one early transient retry; no automatic repeat after read timeout"}
+            "fallback_model": fallback or None,
+            "connection_verified": bool(key_present and enabled and _verified_model and _verified_model in (model, fallback)),
+            "verified_model": _verified_model if key_present and enabled and _verified_model in (model, fallback) else None,
+            "primary_connection_verified": key_present and enabled and _verified_model == model,
+            "read_timeout_seconds": 75,
+            "retry_policy": "one early retry; use configured backup on explicit transient provider errors; never retry a read timeout"}
+
+class GeminiResult(dict):
+    """Validated JSON-shaped data plus request-local transport provenance."""
+    def __init__(self, data, model, primary, attempts):
+        super().__init__(data)
+        self.served_model = model
+        self.primary_model = primary
+        self.attempts = attempts
+
+def provider_metadata(result):
+    primary = model_status()["model"]
+    served = getattr(result, "served_model", primary)
+    return {"model": served, "configured_model": getattr(result, "primary_model", primary),
+            "fallback_used": served != getattr(result, "primary_model", primary),
+            "attempts": getattr(result, "attempts", 1)}
 
 def provider_failure(response):
     """Return only controlled diagnostic text; never reveal upstream bodies or credentials."""
@@ -138,9 +160,12 @@ def gemini_json(instruction, data, response_schema):
     status = model_status()
     if not status["enabled"]:
         raise HTTPException(503, "Gemini is not enabled or GEMINI_API_KEY is missing. Link ENV to the service and redeploy.")
-    model = status["model"]
-    if not re.fullmatch(r"gemini-[a-zA-Z0-9._-]{1,100}", model):
-        raise HTTPException(503, "Invalid configured Gemini model")
+    primary = status["model"]
+    fallback = status["fallback_model"]
+    model = primary
+    if not re.fullmatch(r"gemini-[a-zA-Z0-9._-]{1,100}", primary) or (
+            fallback and not re.fullmatch(r"gemini-[a-zA-Z0-9._-]{1,100}", fallback)):
+        raise HTTPException(503, "Invalid configured Gemini model or backup model")
     encoded = json.dumps(data, ensure_ascii=False, default=str)
     if len(encoded.encode("utf-8")) > 24000:
         raise HTTPException(422, "Model context too large")
@@ -154,19 +179,22 @@ def gemini_json(instruction, data, response_schema):
     outcome = "failed"
     attempt = 0
     try:
-        url = "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent"
-        body = {"systemInstruction": {"parts": [{"text": instruction}]},
-                "contents": [{"role": "user", "parts": [{"text": encoded}]}],
-                "generationConfig": generation_config(model, response_schema)}
-        # A single early retry is allowed only after a connect failure or an
-        # explicit transient server rejection. Count every attempt against quota.
-        # Never silently retry a read timeout: Google may have already billed it.
+        # At most two attempts, including failover. The same consent, budget and
+        # schema apply to both. Never repeat a read timeout (ambiguous billing).
+        attempted = []
+        first_status = None
         for attempt in (1, 2):
             remaining = 75.0 - (time.monotonic() - started)
             if remaining < 3:
                 raise HTTPException(504, "Gemini request budget exhausted. Retry model assistance without saving again.")
             reserve_attempt(limit)
+            attempted.append(model)
+            url = "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent"
+            body = {"systemInstruction": {"parts": [{"text": instruction}]},
+                    "contents": [{"role": "user", "parts": [{"text": encoded}]}],
+                    "generationConfig": generation_config(model, response_schema)}
             retry = False
+            next_model = model
             try:
                 with httpx.Client(timeout=httpx.Timeout(remaining, connect=min(8.0, remaining),
                                                         write=min(8.0, remaining), pool=min(5.0, remaining)),
@@ -175,6 +203,11 @@ def gemini_json(instruction, data, response_schema):
                 if not r.is_success:
                     if r.status_code in (502, 503, 504) and attempt == 1 and time.monotonic() - started < 15:
                         retry = True
+                        first_status = r.status_code
+                        # An explicit service rejection is safer to retry than a
+                        # read timeout. Prefer a different lower-latency model.
+                        next_model = fallback or primary
+                        _log.info("PRISM Gemini primary=%s status=%d retry_model=%s", primary, r.status_code, next_model)
                     else:
                         raise provider_failure(r)
                 else:
@@ -187,7 +220,7 @@ def gemini_json(instruction, data, response_schema):
                         raise ValueError("Expected JSON object")
                     _verified_model = model
                     outcome = "success"
-                    return result
+                    return GeminiResult(result, model, primary, attempt)
             except (httpx.ConnectTimeout, httpx.ConnectError):
                 if attempt == 1 and time.monotonic() - started < 15:
                     retry = True
@@ -203,13 +236,17 @@ def gemini_json(instruction, data, response_schema):
                 raise HTTPException(502, "Gemini returned incomplete or invalid structured output.") from None
             if retry:
                 time.sleep(1.0 + random.uniform(0.0, 0.5))
+                model = next_model
         raise HTTPException(503, "Gemini unavailable after bounded retry.")
     except HTTPException as e:
         outcome = "http_" + str(e.status_code)
+        if first_status is not None and len(attempted) == 2:
+            raise HTTPException(e.status_code,
+                f"Primary {primary} returned HTTP {first_status}; second attempt with {attempted[-1]}: {e.detail}") from None
         raise
     finally:
-        _log.info("PRISM Gemini model=%s outcome=%s attempts=%s elapsed_ms=%d",
-                  model, outcome, attempt, (time.monotonic() - started) * 1000)
+        _log.info("PRISM Gemini model=%s primary=%s outcome=%s attempts=%s elapsed_ms=%d",
+                  model, primary, outcome, attempt, (time.monotonic() - started) * 1000)
         _concurrency.release()
 
 def owner_check(p, user):
@@ -320,7 +357,7 @@ def advisory(p, question, context, allow_external, situation=None):
         if advice.decision_status == "recommend_action" and not cited:
             raise ValueError("Recommendation lacks approved supporting memory")
         # Return only server-selected evidence metadata; never trust model-provided confidence or authority.
-        return {"state":"completed","provider":"gemini","model":model_status()["model"],
+        return {"state":"completed","provider":"gemini",**provider_metadata(out),
                 "advisory_only":True,"authorization":AUTHORIZATION,"requires_action_approval":True,
                 "output":{**advice.model_dump(),"cited_memory_ids":cited},
                 "supporting_memories":[by_id[mid] for mid in cited]}
@@ -408,10 +445,11 @@ def install_workbench(app, store, auth):
             raise HTTPException(403, "Explicit consent required for the synthetic provider check")
         started = time.monotonic()
         try:
-            result = ProbeResult.model_validate(gemini_json(
+            raw = gemini_json(
                 "Return a JSON object with ok set to true. No other text.",
-                {"test":"PRISM synthetic connectivity probe"},ProbeResult.model_json_schema()))
-            return {"state":"completed","provider":"gemini","model":model_status()["model"],
+                {"test":"PRISM synthetic connectivity probe"},ProbeResult.model_json_schema())
+            result = ProbeResult.model_validate(raw)
+            return {"state":"completed","provider":"gemini",**provider_metadata(raw),
                     "verified":result.ok,"elapsed_ms":round((time.monotonic()-started)*1000)}
         except HTTPException as e:
             return {"state":"unavailable","provider":"gemini","model":model_status()["model"],
@@ -451,4 +489,5 @@ def install_workbench(app, store, auth):
                 claims.append(Claim.model_validate(c.model_dump()).model_dump(mode="json",exclude_none=True))
         except (ValueError, ValidationError):
             raise HTTPException(502,"Extraction failed validation; nothing saved") from None
-        return {"draft_claims":claims,"requires_user_review":True,"authorization":AUTHORIZATION}
+        return {"draft_claims":claims,"requires_user_review":True,"authorization":AUTHORIZATION,
+                "model_assistance":{"state":"completed","provider":"gemini",**provider_metadata(out)}}

@@ -181,6 +181,7 @@ def provider_config(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY","test-key-not-real")
     monkeypatch.setenv("PRISM_GEMINI_ENABLED","true")
     monkeypatch.setenv("PRISM_GEMINI_MODEL","gemini-3.5-flash")
+    monkeypatch.setenv("PRISM_GEMINI_FALLBACK_MODEL","gemini-3.5-flash-lite")
     monkeypatch.setenv("PRISM_GEMINI_CALLS_PER_HOUR","20")
     monkeypatch.setattr(wb,"_calls",wb.deque())
     monkeypatch.setattr(wb,"_verified_model",None)
@@ -202,9 +203,14 @@ def test_transport_timeout_retry_and_thinking(provider_config,monkeypatch):
             attempts.append(url)
             return replies.pop(0)
     monkeypatch.setattr(wb.httpx,"Client",FakeClient)
-    assert wb.gemini_json("test",{},wb.ProbeResult.model_json_schema())=={"ok":True}
+    result=wb.gemini_json("test",{},wb.ProbeResult.model_json_schema())
+    assert result=={"ok":True}
     assert len(attempts)==len(wb._calls)==2
+    assert attempts[0].endswith("/gemini-3.5-flash:generateContent")
+    assert attempts[1].endswith("/gemini-3.5-flash-lite:generateContent")
+    assert wb.provider_metadata(result)=={"model":"gemini-3.5-flash-lite","configured_model":"gemini-3.5-flash","fallback_used":True,"attempts":2}
     assert wb.model_status()["connection_verified"]
+    assert not wb.model_status()["primary_connection_verified"]
 
 def test_read_timeout_does_not_repeat_billed_request(provider_config,monkeypatch):
     import httpx
@@ -325,3 +331,42 @@ def test_no_evidence_returns_reasoned_clarification_and_local_fallback(client,mo
     assert m["output"]["decision_status"]=="request_clarification"
     assert m["output"]["reasoning"]
     assert m["supporting_memories"]==[]
+
+
+@pytest.mark.parametrize("first_status,second_status,backup,expected_attempts,expected_status",[
+    (503,503,"gemini-3.5-flash-lite",2,503),
+    (503,429,"gemini-3.5-flash-lite",2,429),
+    (429,503,"gemini-3.5-flash-lite",1,429),
+    (401,503,"gemini-3.5-flash-lite",1,401),
+    (503,503,"",2,503),
+])
+def test_failover_is_bounded_and_preserves_nontransient_errors(provider_config,monkeypatch,first_status,second_status,backup,expected_attempts,expected_status):
+    import httpx
+    from fastapi import HTTPException
+    monkeypatch.setenv("PRISM_GEMINI_MODEL","gemini-flash-latest")
+    monkeypatch.setenv("PRISM_GEMINI_FALLBACK_MODEL",backup)
+    replies=[httpx.Response(first_status),httpx.Response(second_status)]
+    urls=[]
+    class FakeClient:
+        def __init__(self,**kw): pass
+        def __enter__(self): return self
+        def __exit__(self,*a): pass
+        def post(self,url,headers,json):
+            urls.append(url)
+            return replies.pop(0)
+    monkeypatch.setattr(wb.httpx,"Client",FakeClient)
+    with pytest.raises(HTTPException) as e:
+        wb.gemini_json("test",{},wb.ProbeResult.model_json_schema())
+    assert e.value.status_code==expected_status
+    assert len(urls)==len(wb._calls)==expected_attempts
+    if expected_attempts==2:
+        assert urls[1].endswith("/"+(backup or "gemini-flash-latest")+":generateContent")
+        assert "Primary gemini-flash-latest returned HTTP 503" in e.value.detail
+
+def test_probe_reports_real_backup_model(client,monkeypatch):
+    monkeypatch.setenv("PRISM_GEMINI_MODEL","gemini-flash-latest")
+    monkeypatch.setattr(wb,"gemini_json",lambda *a:wb.GeminiResult({"ok":True},"gemini-3.5-flash-lite","gemini-flash-latest",2))
+    result=client.post("/v1/workbench/model-check",json={"allow_external":True},headers=h()).json()
+    assert result["state"]=="completed" and result["verified"]
+    assert result["model"]=="gemini-3.5-flash-lite" and result["fallback_used"]
+    assert result["configured_model"]=="gemini-flash-latest" and result["attempts"]==2

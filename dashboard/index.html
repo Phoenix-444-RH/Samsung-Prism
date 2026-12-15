@@ -127,6 +127,7 @@ function snapshotPage(s){
 }
 function modelResult(m,assessment){const box=N("div");box.append(N("h3","Gemini / model assistance"),N("p","Model: "+m.state+(m.model?" · "+m.model:"")));
  if(m.state==="pending"){box.append(status(m.detail));return box}
+ if(m.fallback_used)box.append(N("p","Backup model used because the primary service was unavailable: "+m.configured_model+". Same evidence and authorization checks apply."));
  if(m.detail)box.append(N("p",(m.http_status?"HTTP "+m.http_status+" — ":"")+m.detail,"status error"));
  if(m.state==="completed"&&m.output){
    const o=m.output,decision=N("div",undefined,"memory");
@@ -181,17 +182,17 @@ async function feedbackPage(s,seq){
 async function benchmarkPage(s,seq){let d=await api("/v1/demo/benchmarks");if(seq!==generation)return;for(const r of d.runs){const t=N("table"),head=N("tr");["System","Current accuracy","Overall","P@5","Recall@5","p95 ms"].forEach(x=>head.append(N("th",x)));t.append(head);for(const [name,m] of Object.entries(r.metrics)){let tr=N("tr");[name,...[m.current_accuracy,m.accuracy,m.precision_at_5,m.recall_at_5].map(v=>(100*v).toFixed(2)+"%"),Number(m.query_p95_ms).toFixed(2)].forEach(x=>tr.append(N("td",x)));t.append(tr)}let wrap=N("div",undefined,"table-wrap");wrap.append(t);s.append(panel(r.run_id,N("p",r.scope),wrap,N("pre",fmt(r.comparison)),N("pre",fmt(r.not_run))))}if(!d.runs.length)s.append(panel("NOT RUN",N("p","No measured result files.")))}
 const probeButton=button("Test Gemini connection",async()=>{
  if(!connected||!provider.enabled)throw Error("Connect with your owner token and configure Gemini first.");
- if(!confirm("Send one minimal synthetic diagnostic request to Gemini? Provider usage may be billed."))return;
+ if(!confirm("Test Gemini with a minimal synthetic request. If the primary is temporarily unavailable, one backup attempt may be made. Provider usage may be billed."))return;
  const seq=generation;
  $("provider").textContent="Testing Gemini with a minimal synthetic request…";
  const result=await api("/v1/workbench/model-check","POST",{allow_external:true});
  if(!connected||seq!==generation)return;
- $("provider").textContent=result.state==="completed"?"Gemini verified: "+result.model+" · "+result.elapsed_ms+" ms":"Gemini "+result.state+" · "+(result.detail||"Invalid response");
+ $("provider").textContent=result.state==="completed"?"Gemini verified: "+result.model+(result.fallback_used?" (backup; primary "+result.configured_model+")":"")+" · "+result.elapsed_ms+" ms":"Gemini "+result.state+(result.http_status?" (HTTP "+result.http_status+")":"")+" · "+(result.detail||"Invalid response");
 });
 probeButton.disabled=true;
 $("provider").after(probeButton);
 for(const [i,p] of pages.entries())$("nav").append(button(p,()=>switchPage(i)));
-$("connect").onclick=async()=>{const b=$("connect");b.disabled=true;try{token=$("token").value.trim();let d=await api("/v1/workbench/status");user=d.user_id;provider=d.gemini;connected=true;probeButton.disabled=!provider.enabled;$("identity").value=user;$("token").value="";$("connection").textContent="Authenticated · "+d.storage+" storage · "+d.contract;$("connection").className="status good";$("provider").textContent=provider.enabled?(provider.connection_verified?"Gemini verified: ":"Gemini configured: ")+provider.model:"Gemini disabled / no key. Deterministic engine available.";resetDraft(sample());render()}catch(e){token="";connected=false;$("connection").textContent=e.message;$("connection").className="status error";render()}finally{b.disabled=false}};
+$("connect").onclick=async()=>{const b=$("connect");b.disabled=true;try{token=$("token").value.trim();let d=await api("/v1/workbench/status");user=d.user_id;provider=d.gemini;connected=true;probeButton.disabled=!provider.enabled;$("identity").value=user;$("token").value="";$("connection").textContent="Authenticated · "+d.storage+" storage · "+d.contract;$("connection").className="status good";$("provider").textContent=provider.enabled?(provider.connection_verified?"Gemini verified: "+(provider.verified_model||provider.model):"Gemini configured: "+provider.model)+(provider.fallback_model?" · backup: "+provider.fallback_model:""):"Gemini disabled / no key. Deterministic engine available.";resetDraft(sample());render()}catch(e){token="";connected=false;$("connection").textContent=e.message;$("connection").className="status error";render()}finally{b.disabled=false}};
 $("disconnect").onclick=()=>{token="";connected=false;provider={};draft=null;probeButton.disabled=true;$("token").value="";$("connection").textContent="Disconnected.";$("provider").textContent="Provider status not checked.";render()};
 render();
 </script></body></html>
