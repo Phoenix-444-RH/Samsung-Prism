@@ -7,12 +7,16 @@ permissions:
   contents: read
 jobs:
   tests:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.13.5'
+          python-version: '3.13'
       - run: pip install -r requirements-render.txt && pip install --no-deps -e .
       - run: python -m pytest -q
+      - name: Check dashboard JavaScript syntax
+        run: |
+          python -c "from pathlib import Path; p=Path('dashboard/index.html').read_text(); Path('/tmp/prism-dashboard.js').write_text(p.split('<script>',1)[1].split('</script>',1)[0])"
+          node --check /tmp/prism-dashboard.js
