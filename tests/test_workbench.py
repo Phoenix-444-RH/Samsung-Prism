@@ -97,3 +97,73 @@ def test_no_private_memory_sent(client,monkeypatch):
     monkeypatch.setattr(wb,"gemini_json",model)
     r=client.post("/v1/workbench/reason",json={"user_id":"demo-persona","question":"drink tea","allow_external":True},headers=h())
     assert r.status_code==200 and r.json()["model_assistance"]["state"]=="completed"
+
+
+def test_two_distinct_snapshots_ignore_seeded_meeting(client):
+    meeting = {"snapshot":snapshot(),"include_candidates":True}
+    first = client.post("/v1/workbench/run",json=meeting,headers=h(key="meeting")).json()
+    assert first["query"]["mode"] == "snapshot"
+    assert {b["predicate"] for b in first["observation_memories"]} == {"decline_meeting_calls"}
+    library = snapshot(event_id="library",recording_id="library",activity="studying",place="library",
+        claims=[{"predicate":"studies_in_quiet_library","value":"yes","source_class":"user_action","quality":0.95},
+                {"predicate":"mutes_notifications_while_studying","value":"yes","source_class":"user_action","quality":0.95},
+                {"predicate":"study_session_location","value":"library","memory_type":"spatial","source_class":"sensor_context"}])
+    body={"snapshot":library,"include_candidates":True}
+    r=client.post("/v1/workbench/run",json=body,headers=h(key="library"))
+    assert r.status_code==200,r.text
+    data=r.json()
+    expected={c["predicate"] for c in library["claims"]}
+    assert {b["predicate"] for b in data["context"]["memories"]} == expected
+    assert {b["predicate"] for b in data["observation_memories"]} == expected
+    assert "decline_meeting_calls" not in data["assessment"]["summary"]
+    assert data["assessment"]["review_state"]=="review_candidates"
+    assert all(any("library" in e["source_event_ids"] for e in b["evidence_summary"]) for b in data["observation_memories"])
+    # A custom question may intentionally retrieve older evidence, but cannot replace this event's receipt.
+    custom=client.post("/v1/workbench/run",json={**body,"question":"decline_meeting_calls"},headers=h(key="library"))
+    assert custom.status_code==200,custom.text
+    assert not custom.json()["ingested"]
+    assert {b["predicate"] for b in custom.json()["context"]["memories"]}=={"decline_meeting_calls"}
+    assert {b["predicate"] for b in custom.json()["observation_memories"]}==expected
+    # Natural language is matched against split predicates, not generic memory words.
+    q={"user_id":"demo-persona","question":"What can we infer about studying in a quiet library?","include_candidates":True}
+    data=client.post("/v1/workbench/reason",json=q,headers=h()).json()
+    assert data["context"]["memories"]
+    assert all(b["predicate"] in expected for b in data["context"]["memories"])
+    data=client.post("/v1/workbench/reason",json={**q,"question":"What can you infer about the user?"},headers=h()).json()
+    assert data["context"]["memories"]==[]
+
+def test_snapshot_without_claims_never_falls_back_to_demo(client):
+    client.post("/v1/workbench/run",json={"snapshot":snapshot(),"include_candidates":True},headers=h(key="prior"))
+    r=client.post("/v1/workbench/run",json={"snapshot":snapshot(event_id="empty",recording_id="empty",claims=[]),"include_candidates":True},headers=h(key="empty"))
+    assert r.status_code==200,r.text
+    j=r.json()
+    assert j["ingested"] and j["observation_memories"]==[] and j["context"]["memories"]==[]
+    assert j["assessment"]["review_state"]=="insufficient_evidence"
+
+def test_receipt_includes_candidates_when_retrieval_excludes_them(client):
+    r=client.post("/v1/workbench/run",json={"snapshot":snapshot()},headers=h())
+    assert r.status_code==200,r.text
+    assert r.json()["context"]["memories"]==[]
+    assert len(r.json()["observation_memories"])==1
+    assert r.json()["observation_assessment"]["review_state"]=="review_candidates"
+
+def test_private_snapshot_does_not_send_auto_question_to_provider(client,monkeypatch):
+    def unexpected(*args):
+        pytest.fail("Private snapshot must never call the model")
+    monkeypatch.setattr(wb,"gemini_json",unexpected)
+    r=client.post("/v1/workbench/run",json={"snapshot":snapshot(consent_scope="private"),"allow_external":True,"include_candidates":True},headers=h())
+    assert r.status_code==200,r.text
+    assert r.json()["model_assistance"]["state"]=="not_requested"
+    assert r.json()["observation_memories"]
+
+@pytest.mark.parametrize("status,body,expected,detail",[
+    (400,{"error":{"details":[{"reason":"API_KEY_INVALID"}]}},401,"API key"),
+    (403,{},403,"denied access"),
+    (404,{},404,"model was not found"),
+    (429,{},429,"quota"),
+    (500,{},502,"provider request failed"),
+])
+def test_sanitized_provider_errors(status,body,expected,detail):
+    import httpx
+    error=wb.provider_failure(httpx.Response(status,json=body))
+    assert error.status_code==expected and detail in error.detail

@@ -58,18 +58,40 @@ class ExtractionResult(Strict):
     claims: list[ExtractionClaim] = Field(max_length=15)
 
 def model_status():
-    model = os.getenv("PRISM_GEMINI_MODEL", "gemini-3.5-flash")
+    model = os.getenv("PRISM_GEMINI_MODEL", "gemini-3.5-flash").strip()
     key_present = bool(os.getenv("GEMINI_API_KEY", "").strip())
     enabled = os.getenv("PRISM_GEMINI_ENABLED", "").lower() in ("1", "true", "yes")
     return {"provider": "gemini", "model": model, "configured": key_present,
             "enabled": key_present and enabled, "requires_request_consent": True,
-            "scope": "synthetic-demo-only", "rate_limit": "per-process, not a billing cap"}
+            "scope": "synthetic-demo-only", "rate_limit": "per-process, not a billing cap",
+            "connection_verified": False}
+
+def provider_failure(response):
+    """Return only controlled diagnostic text; never reveal upstream bodies or credentials."""
+    code = response.status_code
+    reasons = set()
+    try:
+        reasons = {d.get("reason") for d in response.json().get("error", {}).get("details", [])
+                   if isinstance(d, dict) and isinstance(d.get("reason"), str)}
+    except (ValueError, AttributeError, TypeError):
+        pass
+    if "API_KEY_INVALID" in reasons or code == 401:
+        return HTTPException(401, "Gemini rejected the API key. Verify GEMINI_API_KEY in Render ENV.")
+    messages = {
+        400: "Gemini rejected the request or configuration. Check the configured model supports structured JSON output.",
+        403: "Gemini denied access. Check Google AI Studio project/API permissions and model eligibility.",
+        404: "Configured Gemini model was not found or is unavailable to this key. Check PRISM_GEMINI_MODEL in AI Studio.",
+        429: "Gemini quota or rate limit reached. Check AI Studio usage limits.",
+        503: "Gemini service temporarily unavailable."
+    }
+    return HTTPException(code if code in messages else 502,
+                         messages.get(code, "Gemini provider request failed (HTTP %s)." % code))
 
 def gemini_json(instruction, data, response_schema):
     """Never log keys, prompts or raw provider errors. No implicit retries or tools."""
     status = model_status()
     if not status["enabled"]:
-        raise HTTPException(503, "Gemini is disabled or not configured")
+        raise HTTPException(503, "Gemini is not enabled or GEMINI_API_KEY is missing. Link ENV to the service and redeploy.")
     if not re.fullmatch(r"gemini-[a-zA-Z0-9._-]{1,100}", status["model"]):
         raise HTTPException(503, "Invalid configured Gemini model")
     encoded = json.dumps(data, ensure_ascii=False, default=str)
@@ -92,14 +114,13 @@ def gemini_json(instruction, data, response_schema):
         url = "https://generativelanguage.googleapis.com/v1beta/models/" + status["model"] + ":generateContent"
         try:
             with httpx.Client(timeout=httpx.Timeout(30.0, connect=5.0), follow_redirects=False) as client:
-                r = client.post(url, headers={"x-goog-api-key": os.environ["GEMINI_API_KEY"]},
+                r = client.post(url, headers={"x-goog-api-key": os.environ["GEMINI_API_KEY"].strip()},
                     json={"systemInstruction":{"parts":[{"text": instruction}]},
                           "contents":[{"role":"user","parts":[{"text":encoded}]}],
                           "generationConfig":{"temperature":0.1,"maxOutputTokens":2048,
                               "responseMimeType":"application/json","responseJsonSchema":response_schema}})
-                if r.status_code == 429:
-                    raise HTTPException(429, "Gemini quota or rate limit reached")
-                r.raise_for_status()
+                if not r.is_success:
+                    raise provider_failure(r)
                 candidate = r.json()["candidates"][0]
                 if candidate.get("finishReason") != "STOP":
                     raise ValueError("Incomplete model output")
@@ -110,8 +131,12 @@ def gemini_json(instruction, data, response_schema):
                 return result
         except HTTPException:
             raise
-        except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
-            raise HTTPException(502, "Gemini unavailable or returned invalid output") from None
+        except httpx.TimeoutException:
+            raise HTTPException(504, "Gemini request timed out; the local result remains available.") from None
+        except httpx.HTTPError:
+            raise HTTPException(502, "Could not connect to Gemini; check provider connectivity.") from None
+        except (ValueError, KeyError, IndexError, TypeError):
+            raise HTTPException(502, "Gemini returned incomplete or invalid structured output.") from None
     finally:
         _concurrency.release()
 
@@ -161,12 +186,22 @@ def local_assessment(context):
         outcome = "review_candidates"
     else:
         outcome = "provide_context"
-    return {"review_state":outcome, "memory_references":[b["reference"] for b in memories],
+    if not memories:
+        summary = "No eligible relevant memory was found. More evidence or a different question is needed."
+    else:
+        summary = " ".join(
+            f'{b["statement"]} ({b["status"]}/{b["approval_status"]}; confidence {b["confidence"]:.3f}; '
+            f'{len(b["evidence_summary"])} evidence item(s)).'
+            for b in memories
+        )
+        if candidates:
+            summary += " Candidate or contested findings need review; they are not established facts."
+    return {"review_state":outcome, "summary":summary, "memory_references":[b["reference"] for b in memories],
             "evidence_count":sum(len(b["evidence_summary"]) for b in memories),
             "confidence_source":"ledger", "authorization":AUTHORIZATION,
             "explanation":"Context for human or downstream appraisal only; no execution or permission."}
 
-def advisory(p, question, context, allow_external):
+def advisory(p, question, context, allow_external, situation=None):
     result = {"state":"not_requested", "provider":None}
     if not allow_external:
         return result
@@ -184,14 +219,14 @@ def advisory(p, question, context, allow_external):
             "Summarize relevant evidence and uncertainty; cite only supplied IDs. Do not grant permission, "
             "execute actions, infer sensitive traits, invent facts or alter confidence. Ask review questions. "
             "If evidence is absent, say so.",
-            {"question":question,"memories":selected}, ModelAdvice.model_json_schema())
+            {"question":question,"situation":situation or {},"memories":selected}, ModelAdvice.model_json_schema())
         advice = ModelAdvice.model_validate(out)
         if not set(advice.cited_memory_ids) <= {b["id"] for b in selected}:
             raise ValueError("Unverified reference")
         return {"state":"completed","provider":"gemini","model":model_status()["model"],
                 "advisory_only":True,"output":advice.model_dump()}
     except HTTPException as e:
-        return {"state":"unavailable","provider":"gemini","http_status":e.status_code,"detail":e.detail}
+        return {"state":"unavailable","provider":"gemini","model":model_status()["model"],"http_status":e.status_code,"detail":e.detail}
     except (ValueError, ValidationError):
         return {"state":"invalid_output","provider":"gemini","detail":"Response failed evidence or schema validation"}
 
@@ -216,15 +251,30 @@ def install_workbench(app, store, auth):
             raise HTTPException(403,"Consent required")
         if body.allow_external and p.user_id != "demo-persona":
             raise HTTPException(403,"External assistance limited to synthetic demo")
-        question = body.question.strip() or " ".join(c.predicate for c in o.claims) or o.activity
-        # Hold one transaction boundary for the local write and corresponding read; release before remote call.
+        custom_question = body.question.strip()
+        predicates = {c.predicate for c in o.claims}
+        question = custom_question or " ".join(sorted(predicates))
+        situation = {**o.context, "place":o.place, "activity":o.activity}
+        # Commit and read a consistent ledger snapshot; provider calls happen outside the lock.
         with store.lock:
             ingested = store.ingest(o,key,request.state.correlation)
-            q = Query(user_id=o.user_id,query=question,k=body.k,context={"place":o.place,"activity":o.activity,**o.context},include_candidates=body.include_candidates)
-            context = retrieve(store,p,q)
-        # Repeated requests do not re-send model data.
-        model = advisory(p,question,context,body.allow_external) if ingested else {"state":"skipped_duplicate","provider":None}
+            q = Query(user_id=o.user_id,query=question,k=body.k,context=situation,include_candidates=body.include_candidates)
+            context = retrieve(store,p,q,strict=True,predicates=None if custom_question else predicates)
+            receipt_query = Query(user_id=o.user_id,query="",k=50,context=situation,include_candidates=True)
+            receipt = retrieve(store,p,receipt_query,strict=True,source_event_id=o.event_id)
+        # Separate what the current event actually contributed from memories related to a custom question.
+        # Never export a private/sensitive snapshot, including an auto-generated question from its claims.
+        if not ingested:
+            model = {"state":"skipped_duplicate","provider":None}
+        elif body.allow_external and (o.consent_scope != "general" or o.sensitivity != "general"):
+            model = {"state":"not_requested","provider":None,"detail":"Private or sensitive snapshot stays local."}
+        else:
+            model = advisory(p,question or "No structured claims in this observation.",context,body.allow_external,
+                             {"activity":o.activity,"place":o.place} if o.consent_scope=="general" and o.sensitivity=="general" else None)
         return {"ingested":ingested,"event_id":o.event_id,"preview":preview(o),"context":context,
+                "query":{"mode":"custom" if custom_question else "snapshot","effective_question":question,
+                         "predicates":sorted(predicates),"situation":situation},
+                "observation_memories":receipt["memories"],"observation_assessment":local_assessment(receipt),
                 "assessment":local_assessment(context),"model_assistance":model,"correlation_id":request.state.correlation,
                 "authorization":AUTHORIZATION}
 
@@ -235,9 +285,10 @@ def install_workbench(app, store, auth):
             raise HTTPException(422,"Context too large")
         q = Query(user_id=body.user_id,query=body.question,k=body.k,context=body.context,include_candidates=body.include_candidates)
         with store.lock:
-            context = retrieve(store,p,q)
+            context = retrieve(store,p,q,strict=True)
         return {"context":context,"assessment":local_assessment(context),
-                "model_assistance":advisory(p,body.question,context,body.allow_external),"authorization":AUTHORIZATION}
+                "query":{"mode":"custom","effective_question":body.question,"situation":body.context},
+                "model_assistance":advisory(p,body.question,context,body.allow_external,body.context),"authorization":AUTHORIZATION}
 
     @app.post("/v1/workbench/extract")
     def extract(body: ExtractionRequest, p=Depends(auth)):

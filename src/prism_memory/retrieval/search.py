@@ -42,7 +42,26 @@ def rank(query,docs,mode='hybrid',context=None,model=None,reranker=None):
     if reranker and ids:
         top=ids[:20];r=reranker.predict([(query,by[i]['text']) for i in top]);ids=sorted(top,key=lambda i: -float(r[top.index(i)]))+ids[20:]
     return [by[i] for i in ids],{'channels':channels,'weights':weights,'rrf':dict(scores),'backend':'bge' if model else 'tfidf_lexical_fallback'}
-def retrieve(store,p,q):
+# Interactive queries deliberately ignore boilerplate and split structured predicates.
+# The frozen offline benchmark and legacy retrieval defaults remain unchanged.
+_STOP = set("a an and are as at be based by can could did do does for from had has have how i in infer is it its me memory memories about of on or our please provide should that the their them there these they this to user user's was were what when where which who will with would you your yes no true false unknown relevant evidence information context situation preference preferences behavior behaviour behavioral behavioural data current latest now past before".split())
+def workbench_terms(text):
+    words = re.findall(r"[^\W_]+", str(text).casefold(), flags=re.UNICODE)
+    stems = []
+    for word in words:
+        if word in _STOP:
+            continue
+        if len(word) > 4 and word.endswith("ies"):
+            word = word[:-3] + "y"
+        elif len(word) > 5 and word.endswith("ing"):
+            word = word[:-3]
+        elif len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+            word = word[:-1]
+        if word not in _STOP:
+            stems.append(word)
+    return stems
+
+def retrieve(store,p,q,*,strict=False,predicates=None,source_event_id=None):
     start=time.perf_counter();ctx=q.context
     if q.as_of or q.recorded_as_of:
         events=store.get_events(q.user_id,p.scopes,p.sensitivities,q.recorded_as_of);bs,_,_=project(episodes(events),q.as_of)
@@ -59,8 +78,36 @@ def retrieve(store,p,q):
         if b['epistemic_status']=='active' and b['approval_status']=='approved' or q.include_candidates and p.owner and b['epistemic_status'] in ('candidate','contested') and b['approval_status']!='rejected':
             if ctx and any(k in ctx and ctx[k]!=v for k,v in b['context_scope'].items()):continue
             allowed.append(b)
+    # Keep authorization and lifecycle filtering above all relevance filters.
+    visible={b['id']:b for b in allowed}
+    if predicates is not None:
+        allowed=[b for b in allowed if b['predicate'] in predicates]
+    if source_event_id is not None:
+        # Use ledger provenance, not similarity, to identify the submitted event's memories.
+        source_ids={e['id'] for e in store.scoped('evidence',q.user_id,p.scopes,p.sensitivities)
+                    if source_event_id in e['source_event_ids']}
+        allowed=[b for b in allowed if source_ids.intersection(b['evidence_ids'])]
     docs=[{'id':b['id'],'text':b['statement']+' '+b['memory_type']+' '+str(b['context_scope']),'time':b['valid_from'],'context':b['context_scope'],'belief':b} for b in allowed]
-    ranked,trace=rank(q.query,docs,'prism',ctx);out=[]
+    query=q.query
+    if strict:
+        query=' '.join(workbench_terms(query))
+        for d in docs:
+            b=d['belief']
+            d['text']=' '.join(workbench_terms(b['predicate']+' '+str(b['value'])+' '+' '.join(b['context_scope'].values())))
+        if predicates is None and source_event_id is None:
+            tokens=set(query.split())
+            docs=[d for d in docs if tokens.intersection(d['text'].split())]
+    if source_event_id is not None:
+        ranked=sorted(docs,key=lambda d:(d['belief']['predicate'],d['id']))
+        trace={'backend':'source_event_provenance','source_event_id':source_event_id}
+    elif predicates is not None and not query:
+        ranked=sorted(docs,key=lambda d:(d['belief']['predicate'],d['id']))
+        trace={'backend':'exact_predicate'}
+    else:
+        ranked,trace=rank(query,docs,'prism',ctx)
+    if strict:
+        trace.update({'query_mode':'source_event' if source_event_id is not None else ('snapshot_predicates' if predicates is not None else 'custom_relevance'),'effective_terms':query.split(),'eligible_matches':len(docs)})
+    out=[]
     for d in ranked[:q.k]:
         b=d['belief'];ev=[]
         for eid in b['evidence_ids']:
@@ -68,6 +115,7 @@ def retrieve(store,p,q):
             if r:ev.append(r)
         if len(ev)!=len(b['evidence_ids']):continue
         # Exceptions reference only accessible beliefs; preserve their polarity and scope.
-        visible={x['id']:x for x in allowed};b=dict(b);b['exceptions']=[e for e in b['exceptions'] if e['memory_id'] in visible]
-        b['reference']=b['id'];b['type']=b['memory_type'];b['status']=b['epistemic_status'];b['evidence_summary']=[{'reference':x['id'],'episode_id':x['episode_id'],'source':x['source_class'],'polarity':x['polarity'],'quality':x['quality'],'observed_at':x['observed_at']} for x in ev];out.append(b)
-    return {'schema_version':'1.0','memories':out,'policies':store.policies(q.user_id,p.scopes),'conflicts':[{'memory_id':b['id'],'predicate':b['predicate']} for b in bs if b['epistemic_status']=='contested' and b['approval_status']!='rejected' and p.owner],'missing_information':[] if out else ['No eligible relevant memory found'],'inferences':infer(out),'authorization':'not_determined_by_memory','latency_ms':(time.perf_counter()-start)*1000,'retrieval_trace':trace}
+        b=dict(b);b['exceptions']=[e for e in b['exceptions'] if e['memory_id'] in visible]
+        b['reference']=b['id'];b['type']=b['memory_type'];b['status']=b['epistemic_status'];b['evidence_summary']=[{'reference':x['id'],'episode_id':x['episode_id'],'source':x['source_class'],'polarity':x['polarity'],'quality':x['quality'],'observed_at':x['observed_at'],**({'source_event_ids':x['source_event_ids']} if strict and p.owner else {})} for x in ev];out.append(b)
+    relevant_ids={d['id'] for d in docs} if strict else None
+    return {'schema_version':'1.0','memories':out,'policies':store.policies(q.user_id,p.scopes),'conflicts':[{'memory_id':b['id'],'predicate':b['predicate']} for b in bs if b['epistemic_status']=='contested' and b['approval_status']!='rejected' and p.owner and (relevant_ids is None or b['id'] in relevant_ids)],'missing_information':[] if out else ['No eligible relevant memory found'],'inferences':infer(out),'authorization':'not_determined_by_memory','latency_ms':(time.perf_counter()-start)*1000,'retrieval_trace':trace}
