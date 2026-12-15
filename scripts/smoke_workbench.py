@@ -9,10 +9,32 @@ from playwright.sync_api import sync_playwright, expect
 BASE = "http://127.0.0.1:10000"
 TOKEN = "browser-ci-only-" + "z"*40
 
+def run_controlled_provider_server():
+    # Mock only Google transport, not the workbench API, schema or retrieval.
+    from prism_memory import workbench as wb
+    from prism_memory.render_host import main as serve
+    def controlled(instruction,data,schema):
+        if schema.get("title")=="ProbeResult":
+            return {"ok":True}
+        assert schema.get("title")=="ModelAdvice"
+        memories=data["memories"]
+        if memories:
+            return {"summary":"Controlled provider found approved evidence.",
+                    "decision_status":"recommend_action","recommended_action":"Offer the recorded preference as an option.",
+                    "reasoning":"The approved memory supports the option; do not execute it automatically.",
+                    "cited_memory_ids":[memories[0]["id"]],"uncertainties":["Context may change."],"review_questions":[]}
+        return {"summary":"Controlled provider has no approved evidence.",
+                "decision_status":"request_clarification","recommended_action":"Ask the user to confirm the observation.",
+                "reasoning":"No approved supporting memory is available for this situation.",
+                "cited_memory_ids":[],"uncertainties":["The observation is not yet an established preference."],
+                "review_questions":["Is this a usual behaviour?"]}
+    wb.gemini_json=controlled
+    serve()
+
 def main():
-    env = dict(os.environ, PRISM_DEMO_TOKEN=TOKEN, PORT="10000", PRISM_GEMINI_ENABLED="false")
-    env.pop("GEMINI_API_KEY", None)
-    server = subprocess.Popen([sys.executable,"-m","prism_memory.render_host"],env=env)
+    env = dict(os.environ, PRISM_DEMO_TOKEN=TOKEN, PORT="10000", PRISM_GEMINI_ENABLED="true",
+               GEMINI_API_KEY="ci-controlled-provider-not-a-real-key")
+    server = subprocess.Popen([sys.executable,__file__,"--controlled-provider-server"],env=env)
     try:
         for _ in range(120):
             if server.poll() is not None:
@@ -34,7 +56,8 @@ def main():
             page.get_by_label("Owner access token").fill(TOKEN)
             page.get_by_role("button",name="Connect",exact=True).click()
             expect(page.get_by_text("Authenticated · ephemeral storage")).to_be_visible(timeout=15000)
-            expect(page.get_by_role("button",name="Test Gemini connection")).to_be_disabled()
+            expect(page.get_by_role("button",name="Test Gemini connection")).to_be_enabled()
+            expect(page.get_by_label("Allow Gemini to process",exact=False)).not_to_be_checked()
             page.get_by_label("Where · Place").fill("library")
             page.get_by_label("What · Activity").fill("study")
             page.get_by_label("Predicate",exact=True).fill("browser_test_preference")
@@ -49,6 +72,13 @@ def main():
             expect(page.get_by_text("Memories supported by this snapshot")).to_be_visible()
             expect(page.get_by_role("heading",name="browser_test_preference: quiet")).to_have_count(2)
             expect(page.get_by_role("heading",name="decline_meeting_calls: yes")).to_have_count(0)
+            expect(page.get_by_role("heading",name="Local decision rationale")).to_be_visible()
+            page.get_by_label("Allow Gemini to process",exact=False).check()
+            page.get_by_role("button",name="Retry Gemini (no memory write)").click()
+            expect(page.get_by_role("heading",name="Final recommended action")).to_be_visible(timeout=15000)
+            expect(page.get_by_role("heading",name="Why Gemini recommends this")).to_be_visible()
+            expect(page.get_by_text("Ask the user to confirm the observation.",exact=True)).to_be_visible()
+            expect(page.get_by_text("No approved supporting memory is available for this situation.",exact=True)).to_be_visible()
             page.get_by_role("button",name="Why? / evidence").first.click()
             expect(page.locator("pre").filter(has_text="source_event_ids").first).to_be_visible()
             # Import a genuinely different snapshot. No meeting defaults or stale custom query may survive.
@@ -76,14 +106,19 @@ def main():
             page.get_by_role("button",name="Reasoning & retrieval",exact=True).click()
             page.get_by_label("Question",exact=True).fill("morning_drink tea")
             page.get_by_label("Situation context (editable JSON)").fill("{}")
+            page.get_by_label("Allow Gemini to process",exact=False).check()
             page.get_by_role("button",name="Run retrieval and reasoning").click()
             expect(page.get_by_text("Reasoning completed.")).to_be_visible(timeout=15000)
             expect(page.get_by_text("Review state: provide_context")).to_be_visible()
+            expect(page.get_by_role("heading",name="Why Gemini recommends this")).to_be_visible()
+            expect(page.get_by_text("Offer the recorded preference as an option.",exact=True)).to_be_visible()
+            expect(page.get_by_text("The approved memory supports the option; do not execute it automatically.",exact=True)).to_be_visible()
+            expect(page.get_by_role("button",name="Inspect cited evidence")).to_be_visible()
             page.get_by_role("button",name="Disconnect").click()
             expect(page.get_by_role("heading",name="Connect to begin")).to_be_visible()
             assert not errors,errors
             browser.close()
-        print("Browser E2E passed: authenticate, edit, validate, ingest, inspect evidence, statement, reasoning, disconnect.")
+        print("Browser E2E passed: authenticate, edit, validate, ingest, inspect evidence, statement, grounded action explanation, safe clarification, disconnect (controlled provider).")
     finally:
         server.terminate()
         try:
@@ -92,4 +127,7 @@ def main():
             server.kill()
 
 if __name__ == "__main__":
-    main()
+    if "--controlled-provider-server" in sys.argv:
+        run_controlled_provider_server()
+    else:
+        main()

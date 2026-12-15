@@ -97,7 +97,7 @@ function snapshotPage(s){
    for(const b of data.observation_memories)results.append(memoryCard(b));
    results.append(N("h3","Relevant retrieved memories"),N("p",data.assessment.summary));
    for(const b of data.context.memories)results.append(memoryCard(b));
-   results.append(modelResult(data.model_assistance));
+   results.append(modelResult(data.model_assistance,data.assessment));
    if(adviceRequest&&provider.enabled&&data.model_assistance.state!=="completed"&&data.model_assistance.state!=="pending"){
      results.append(button("Retry Gemini (no memory write)",async()=>{
        if(!external.input.checked)throw Error("Enable Gemini consent before retrying.");
@@ -125,10 +125,35 @@ function snapshotPage(s){
  const importFile=inp("","file");importFile.accept=".json,application/json";importFile.onchange=async()=>{try{const f=importFile.files[0];if(!f)return;if(f.size>32768)throw Error("Maximum 32 KiB JSON");const x=jsonObject(JSON.parse(await f.text()),"Snapshot");if(x.user_id&&x.user_id!==user)throw Error("Wrong persona");resetDraft(importedSnapshot(x));render()}catch(e){show(e.message,true)}};
  editor.append(field("Import JSON snapshot",importFile),N("h3","Retrieval and review settings"),grid(field("Question / retrieval query",question),field("Top K",k)),N("p","Leave the question blank to analyze the claims in the current snapshot. Enter a question only when you want a separate retrieval query."),candidates.wrap,consent.wrap,external.wrap,N("p","Gemini is optional. The deterministic ledger remains authoritative."),row(button("Validate snapshot",async()=>{const seq=generation,key=runKey;const d=await api("/v1/workbench/validate","POST",payload());if(seq!==generation||key!==runKey)return;result(d);show("Snapshot validated; no memory written.")}),button("Commit & reason",async()=>{if(submitted)throw Error("Already submitted. Clone with a new event ID for new evidence.");const d=payload();if(!d.snapshot.consent)throw Error("Consent is required");const seq=generation,key=runKey;const wantsModel=d.allow_external;const r=await api("/v1/workbench/run","POST",{...d,allow_external:false},key);if(seq!==generation||key!==runKey)return;submitted=true;committedResult=r;adviceRequest=d.snapshot.consent_scope==="general"&&d.snapshot.sensitivity==="general"?{user_id:user,event_id:r.event_id,question:d.question,k:d.k,include_candidates:d.include_candidates}:null;result(r);show(r.ingested?"Saved and retrieved through the actual memory API.":"Duplicate event safely ignored.");if(wantsModel&&r.ingested&&adviceRequest)await requestAdvice()},true)));
 }
-function modelResult(m){const box=N("div");box.append(N("h3","Gemini / model assistance"),N("p","Model: "+m.state+(m.model?" · "+m.model:"")));if(m.state==="pending"){box.append(status(m.detail));return box}
+function modelResult(m,assessment){const box=N("div");box.append(N("h3","Gemini / model assistance"),N("p","Model: "+m.state+(m.model?" · "+m.model:"")));
+ if(m.state==="pending"){box.append(status(m.detail));return box}
  if(m.detail)box.append(N("p",(m.http_status?"HTTP "+m.http_status+" — ":"")+m.detail,"status error"));
- if(m.output){box.append(N("p",m.output.summary));if(m.output.uncertainties?.length)box.append(N("p","Uncertainty: "+m.output.uncertainties.join(" · ")));if(m.output.review_questions?.length)box.append(N("p","Review questions: "+m.output.review_questions.join(" · ")))}
- else box.append(N("p","Local evidence and confidence are shown above; no model-generated answer is implied."));
+ if(m.state==="completed"&&m.output){
+   const o=m.output,decision=N("div",undefined,"memory");
+   const states={recommend_action:"Recommendation",request_clarification:"Clarification needed",insufficient_evidence:"Insufficient evidence"};
+   box.append(N("p",o.summary));
+   decision.append(N("h3","Final recommended action"),N("div",states[o.decision_status]||o.decision_status,"tag"),N("p",o.recommended_action),
+                   N("h3","Why Gemini recommends this"),N("p",o.reasoning));
+   decision.append(N("h3","Supporting memories"));
+   if(m.supporting_memories?.length){
+     for(const b of m.supporting_memories){
+       const evidence=N("div",undefined,"memory");
+       evidence.append(N("p",b.statement),N("p","Ledger assertion confidence: "+Number(b.assertion_confidence??b.confidence).toFixed(3)),
+         N("p","Supporting episodes: "+b.supporting_episodes+" · Contradicting episodes: "+b.contradicting_episodes),
+         N("p","Memory ID: "+b.id),N("p","Applicability: "+(Object.keys(b.context||{}).length?fmt(b.context):"general")));
+       const details=N("pre");
+       evidence.append(button("Inspect cited evidence",async()=>{details.textContent=fmt(await api("/v1/memories/"+encodeURIComponent(b.id)+"/why"))}),details);
+       decision.append(evidence);
+     }
+   }else decision.append(N("p","No approved supporting memory was cited. Treat the action as clarification or abstention, not an established preference."));
+   if(o.uncertainties?.length)decision.append(N("h3","Uncertainty and limitations"),N("p",o.uncertainties.join(" · ")));
+   if(o.review_questions?.length)decision.append(N("h3","Questions before acting"),N("p",o.review_questions.join(" · ")));
+   decision.append(N("p","Advisory only — no action has been executed. Separate authorization and downstream review are required."));
+   box.append(decision);
+ }else{
+   box.append(N("p","No successful Gemini decision. The following is the deterministic local next step, not a model-generated answer."));
+   if(assessment){box.append(N("h3","Local recommended next step"),N("p",assessment.recommended_next_step),N("h3","Local decision rationale"),N("p",assessment.decision_rationale))}
+ }
  return box}
 function memoryCard(b){const e=N("div",undefined,"memory"),confidence=Number(b.confidence);e.append(N("h3",b.statement||b.predicate||b.reference),N("div",b.epistemic_status+" / "+b.approval_status,"tag"),N("div",Number.isFinite(confidence)?confidence.toFixed(3):"—","confidence"),N("p","ID: "+(b.reference||b.id)),N("p",Object.keys(b.context_scope||{}).length?"Applicability: "+fmt(b.context_scope):"Applicability: general (no conditional context learned)"));const out=N("pre");e.append(button("Why? / evidence",async()=>{out.textContent=fmt(await api("/v1/memories/"+encodeURIComponent(b.reference||b.id)+"/why"))}),out);return e}
 function messagePage(s){
@@ -144,7 +169,7 @@ async function memoryPage(s,seq){
 }
 function reasonPage(s){
  const q=area("",3),ctx=area("{}",4),k=inp("5","number"),candidate=check("Include candidate memories",false),external=check("Allow Gemini to process this synthetic question and approved general memories."),out=N("div");external.input.disabled=!provider.enabled;q.placeholder="Ask about a specific habit, activity, place, or preference";
- s.append(panel("Retrieve and assess context",field("Question",q),field("Situation context (editable JSON)",ctx),field("Top K",k),candidate.wrap,external.wrap,button("Run retrieval and reasoning",async()=>{if(!q.value.trim())throw Error("Enter a question about the persona.");const seq=generation;let r=await api("/v1/workbench/reason","POST",{user_id:user,question:q.value.trim(),context:jsonField(ctx,"Context","object"),k:Number(k.value),include_candidates:candidate.input.checked,allow_external:external.input.checked});if(seq!==generation)return;out.replaceChildren(N("h3","Review state: "+r.assessment.review_state),N("p","Question: "+r.query.effective_question),N("p",r.assessment.summary));for(const b of r.context.memories)out.append(memoryCard(b));out.append(modelResult(r.model_assistance),output("Advisory result",{assessment:r.assessment,model_assistance:r.model_assistance,authorization:r.authorization}),output("Full retrieval trace",r.context));show("Reasoning completed.")},true),out));
+ s.append(panel("Retrieve and assess context",field("Question",q),field("Situation context (editable JSON)",ctx),field("Top K",k),candidate.wrap,external.wrap,button("Run retrieval and reasoning",async()=>{if(!q.value.trim())throw Error("Enter a question about the persona.");const seq=generation;let r=await api("/v1/workbench/reason","POST",{user_id:user,question:q.value.trim(),context:jsonField(ctx,"Context","object"),k:Number(k.value),include_candidates:candidate.input.checked,allow_external:external.input.checked});if(seq!==generation)return;out.replaceChildren(N("h3","Review state: "+r.assessment.review_state),N("p","Question: "+r.query.effective_question),N("p",r.assessment.summary));for(const b of r.context.memories)out.append(memoryCard(b));out.append(modelResult(r.model_assistance,r.assessment),output("Advisory result",{assessment:r.assessment,model_assistance:r.model_assistance,authorization:r.authorization}),output("Full retrieval trace",r.context));show("Reasoning completed.")},true),out));
 }
 async function feedbackPage(s,seq){
  const id=inp(),value=area('"corrected value"',3),action=select(["confirm","correct","reject"],"correct"),out=N("pre"),policyId=inp("synthetic-policy"),policyText=area("Please do not disturb me during meetings.",3),scope=select(["general","private"],"general");

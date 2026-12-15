@@ -68,11 +68,16 @@ def test_no_key_falls_back(client):
     assert r.json()["model_assistance"]["state"]=="unavailable"
     assert r.json()["assessment"]["review_state"]=="insufficient_evidence"
 
+def model_advice(summary="No evidence", cited=(), status="request_clarification",
+                 action="Ask the user to confirm the preference.", reasoning="The available approved evidence is insufficient to justify a personalized action."):
+    return {"summary":summary,"decision_status":status,"recommended_action":action,
+            "reasoning":reasoning,"cited_memory_ids":list(cited),"uncertainties":[],"review_questions":[]}
+
 def test_provider_evidence_validation(client,monkeypatch):
-    monkeypatch.setattr(wb,"gemini_json",lambda *a:{"summary":"Unverified","cited_memory_ids":["fake"],"uncertainties":[],"review_questions":[]})
+    monkeypatch.setattr(wb,"gemini_json",lambda *a:model_advice(summary="Unverified",cited=["fake"],status="recommend_action"))
     r=client.post("/v1/workbench/reason",json={"user_id":"demo-persona","question":"meeting","allow_external":True},headers=h())
     assert r.status_code==200 and r.json()["model_assistance"]["state"]=="invalid_output"
-    monkeypatch.setattr(wb,"gemini_json",lambda *a:{"summary":"No evidence","cited_memory_ids":[],"uncertainties":["No evidence"],"review_questions":[]})
+    monkeypatch.setattr(wb,"gemini_json",lambda *a:model_advice())
     r=client.post("/v1/workbench/reason",json={"user_id":"demo-persona","question":"meeting","allow_external":True},headers=h())
     assert r.json()["model_assistance"]["state"]=="completed"
 
@@ -93,7 +98,9 @@ def test_no_private_memory_sent(client,monkeypatch):
     def model(instruction,data,schema):
         assert data["memories"]
         assert len(data["memories"])==1
-        return {"summary":"Evidence exists","cited_memory_ids":[data["memories"][0]["id"]]}
+        return model_advice(summary="Evidence exists",cited=[data["memories"][0]["id"]],
+                            status="recommend_action",action="Offer tea in the morning.",
+                            reasoning="The approved statement records a preference for tea.")
     monkeypatch.setattr(wb,"gemini_json",model)
     r=client.post("/v1/workbench/reason",json={"user_id":"demo-persona","question":"drink tea","allow_external":True},headers=h())
     assert r.status_code==200 and r.json()["model_assistance"]["state"]=="completed"
@@ -236,7 +243,7 @@ def test_advice_retry_never_recommits_observation(client,monkeypatch):
     monkeypatch.setattr(wb,"gemini_json",timeout)
     r=client.post("/v1/workbench/advise-observation",json=request,headers=h())
     assert r.status_code==200 and r.json()["model_assistance"]["http_status"]==504
-    monkeypatch.setattr(wb,"gemini_json",lambda *a:{"summary":"No approved evidence","cited_memory_ids":[]})
+    monkeypatch.setattr(wb,"gemini_json",lambda *a:model_advice(summary="No approved evidence"))
     r=client.post("/v1/workbench/advise-observation",json=request,headers=h())
     assert r.status_code==200 and r.json()["model_assistance"]["state"]=="completed"
     assert client.get("/v1/beliefs",headers=h()).json()["memories"]==before
@@ -250,3 +257,71 @@ def test_advice_retry_private_observation_stays_local(client,monkeypatch):
     monkeypatch.setattr(wb,"gemini_json",unexpected)
     r=client.post("/v1/workbench/advise-observation",json={"user_id":"demo-persona","event_id":"edit-1","allow_external":True},headers=h())
     assert r.status_code==200 and r.json()["model_assistance"]["state"]=="not_requested"
+
+
+@pytest.mark.parametrize("change",[
+    {"reasoning":""},
+    {"reasoning":"   "},
+    {"recommended_action":""},
+    {"decision_status":"execute"},
+    {"decision_status":"recommend_action"},
+    {"cited_memory_ids":["fabricated"]},
+])
+def test_action_and_reasoning_are_validated(client,monkeypatch,change):
+    monkeypatch.setattr(wb,"gemini_json",lambda *a:{**model_advice(),**change})
+    r=client.post("/v1/workbench/reason",json={"user_id":"demo-persona","question":"meeting","allow_external":True},headers=h())
+    assert r.status_code==200,r.text
+    assert r.json()["model_assistance"]["state"]=="invalid_output"
+    assert "output" not in r.json()["model_assistance"]
+
+def test_missing_reasoning_or_action_is_not_accepted(client,monkeypatch):
+    for field in ("reasoning","recommended_action","decision_status","cited_memory_ids"):
+        out=model_advice()
+        del out[field]
+        monkeypatch.setattr(wb,"gemini_json",lambda *a:out)
+        r=client.post("/v1/workbench/reason",json={"user_id":"demo-persona","question":"meeting","allow_external":True},headers=h())
+        assert r.json()["model_assistance"]["state"]=="invalid_output"
+
+def test_decision_has_grounded_references_and_server_authority(client,monkeypatch):
+    statement="I prefer tea in the morning."
+    r=client.post("/v1/ingest/message",headers=h(key="tea"),json={"user_id":"demo-persona","event_id":"tea",
+        "text":statement,"occurred_at":"2026-12-15T10:00:00Z","consent":True,
+        "claims":[{"predicate":"morning_drink","value":"tea","quote":statement,"memory_type":"preference"}]})
+    assert r.status_code==200,r.text
+    before=client.get("/v1/beliefs",headers=h()).json()["memories"]
+    def provider(instruction,data,schema):
+        assert "WHY" in instruction
+        assert set(("recommended_action","reasoning","decision_status","cited_memory_ids"))<=set(schema["required"])
+        assert data["situation"]=={"activity":"breakfast"}
+        assert len(data["memories"])==1
+        memory=data["memories"][0]
+        return model_advice(summary="Tea is supported by an explicit preference.",
+            cited=[memory["id"],memory["id"]],status="recommend_action",
+            action="Offer tea as an option.",reasoning="The approved morning-drink memory records tea; offer it rather than ordering automatically.")
+    monkeypatch.setattr(wb,"gemini_json",provider)
+    r=client.post("/v1/workbench/reason",json={"user_id":"demo-persona","question":"morning_drink tea",
+        "context":{"activity":"breakfast"},"allow_external":True},headers=h())
+    assert r.status_code==200,r.text
+    m=r.json()["model_assistance"]
+    assert m["state"]=="completed" and m["advisory_only"] and m["requires_action_approval"]
+    assert m["authorization"]==wb.AUTHORIZATION
+    assert m["output"]["recommended_action"]=="Offer tea as an option."
+    assert "approved morning-drink memory" in m["output"]["reasoning"]
+    assert len(m["output"]["cited_memory_ids"])==1
+    assert m["supporting_memories"][0]["id"]==m["output"]["cited_memory_ids"][0]
+    assert m["supporting_memories"][0]["confidence"]==before[0]["confidence"]
+    assert client.get("/v1/beliefs",headers=h()).json()["memories"]==before
+
+def test_no_evidence_returns_reasoned_clarification_and_local_fallback(client,monkeypatch):
+    monkeypatch.setattr(wb,"gemini_json",lambda *a:model_advice())
+    r=client.post("/v1/workbench/run",json={"snapshot":snapshot(),"include_candidates":True},headers=h())
+    j=r.json()
+    assert j["assessment"]["recommended_next_step"]
+    assert j["assessment"]["decision_rationale"]
+    r=client.post("/v1/workbench/advise-observation",json={"user_id":"demo-persona","event_id":"edit-1",
+        "include_candidates":True,"allow_external":True},headers=h())
+    m=r.json()["model_assistance"]
+    assert m["state"]=="completed"
+    assert m["output"]["decision_status"]=="request_clarification"
+    assert m["output"]["reasoning"]
+    assert m["supporting_memories"]==[]
