@@ -5,3 +5,4 @@
 - Confirm Appraiser/Prediction ownership and downstream access-scope contracts.
 - Supply an accessible local or zero-cost LLM endpoint; enable model/package downloads.
 - Two members label 50 judge samples if an unofficial judge is used; write three independent hand-authored scenarios; record demo videos.
+- Review the proposed novelty against full paper methods, not abstracts only; confirm with supervisor.

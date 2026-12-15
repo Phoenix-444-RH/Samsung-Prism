@@ -1,0 +1,22 @@
+{
+  "python": "3.13.5 (main, Jul 15 2026, 20:25:40) [GCC 14.2.0]",
+  "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+  "sqlite": "3.46.1",
+  "disk_free": 32009650176,
+  "cpu_count": 5,
+  "packages": {
+    "fastapi": "0.128.2",
+    "pydantic": "2.13.5",
+    "protobuf": "6.33.6",
+    "langgraph": null,
+    "qdrant-client": null,
+    "sentence-transformers": null,
+    "streamlit": null,
+    "hypothesis": null,
+    "torch": "2.10.0+cpu"
+  },
+  "fts5": true,
+  "gpu": "CPU only",
+  "ram_bytes": 6236819456,
+  "llm": "WARNING: Set LLM_MODEL to a verified real model"
+}
