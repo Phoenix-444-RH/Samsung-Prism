@@ -135,4 +135,6 @@ def create_app(store=None):
         for path in sorted(root.glob('*-offline-*.json')):
             data=json.loads(path.read_text(encoding='utf-8'));runs.append({k:data[k] for k in ('run_id','scope','metrics','comparison','not_run')})
         return {'runs':runs}
+    from prism_memory.workbench import install_workbench
+    install_workbench(app, store, auth)
     return app
