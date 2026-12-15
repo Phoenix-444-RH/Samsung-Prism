@@ -59,6 +59,7 @@ async function render(){
 }
 function snapshotPage(s){
  if(!draft)resetDraft(sample());
+ let committedResult=null, adviceRequest=null, adviceBusy=false;
  const editor=panel("1 · Edit perception snapshot"),results=panel("2 · Validation and evidence trace",N("p","Validate before committing. The server will normalize the same payload and return its decisions."));
  const layout=N("div",undefined,"layout");layout.append(editor,results);s.append(layout);
  let v=draft;let fields={};
@@ -96,14 +97,35 @@ function snapshotPage(s){
    for(const b of data.observation_memories)results.append(memoryCard(b));
    results.append(N("h3","Relevant retrieved memories"),N("p",data.assessment.summary));
    for(const b of data.context.memories)results.append(memoryCard(b));
-   results.append(modelResult(data.model_assistance),output("Decision and model advice",{assessment:data.assessment,observation_assessment:data.observation_assessment,model_assistance:data.model_assistance,authorization:data.authorization}));
+   results.append(modelResult(data.model_assistance));
+   if(adviceRequest&&provider.enabled&&data.model_assistance.state!=="completed"&&data.model_assistance.state!=="pending"){
+     results.append(button("Retry Gemini (no memory write)",async()=>{
+       if(!external.input.checked)throw Error("Enable Gemini consent before retrying.");
+       await requestAdvice();
+     },true));
+   }
+   results.append(output("Decision and model advice",{assessment:data.assessment,observation_assessment:data.observation_assessment,model_assistance:data.model_assistance,authorization:data.authorization}));
    const trace=N("details");trace.append(N("summary","Full normalized snapshot, evidence and retrieval trace"),N("pre",fmt(data)));results.append(trace)
  }else{results.append(N("p","Validation passed. Nothing has been stored.","good"),N("pre",fmt(data)))}}
+ async function requestAdvice(){
+   if(adviceBusy||!committedResult||!adviceRequest)return;
+   const seq=generation,key=runKey,request={...adviceRequest,allow_external:true};
+   adviceBusy=true;
+   committedResult.model_assistance={state:"pending",model:provider.model,detail:"Local observation saved. Gemini is processing separately."};result(committedResult);
+   try{
+     const r=await api("/v1/workbench/advise-observation","POST",request);
+     if(seq!==generation||key!==runKey)return;
+     committedResult.model_assistance=r.model_assistance;result(committedResult);
+   }catch(e){
+     if(seq!==generation||key!==runKey)return;
+     committedResult.model_assistance={state:"unavailable",model:provider.model,detail:e.message};result(committedResult);
+   }finally{adviceBusy=false}
+ }
  editor.append(N("p","Edit every provisional field or import JSON. IDs and clock anchors are used for deduplication and temporal reasoning."),row(button("Save draft",()=>{draft=collect();raw.value=fmt(draft);show("Draft retained in this session.")}),button("New observation",()=>{resetDraft(emptySnapshot());render()}),button("Load example meeting",()=>{resetDraft(sample());render()}),button("Clone with new event ID",()=>{const x=collect();x.event_id="snapshot-"+uid();x.recording_id=x.event_id;resetDraft(x);render()}),button("Download JSON",()=>download("prism-snapshot.json",collect()))),grid(event,rec,time,offset,duration,quality,activity,place,scope,sensitivity),grid(ctx,signals,missing),grid(note,rawRef),N("h3","Structured claims"),claims,button("Add claim",()=>{if(cards.length>=20)throw Error("Maximum 20 claims");addClaim()}),rawDetails,row(button("Fields → JSON",()=>{draft=collect();raw.value=fmt(draft);rawDetails.open=true;show("JSON refreshed from editable fields.")}),button("Apply JSON → fields",()=>{const x=jsonObject(jsonField(raw,"Snapshot"),"Snapshot");if(x.user_id!==undefined&&x.user_id!==user)throw Error("Snapshot must belong to this persona");resetDraft(importedSnapshot(x));render()})));
  const importFile=inp("","file");importFile.accept=".json,application/json";importFile.onchange=async()=>{try{const f=importFile.files[0];if(!f)return;if(f.size>32768)throw Error("Maximum 32 KiB JSON");const x=jsonObject(JSON.parse(await f.text()),"Snapshot");if(x.user_id&&x.user_id!==user)throw Error("Wrong persona");resetDraft(importedSnapshot(x));render()}catch(e){show(e.message,true)}};
- editor.append(field("Import JSON snapshot",importFile),N("h3","Retrieval and review settings"),grid(field("Question / retrieval query",question),field("Top K",k)),N("p","Leave the question blank to analyze the claims in the current snapshot. Enter a question only when you want a separate retrieval query."),candidates.wrap,consent.wrap,external.wrap,N("p","Gemini is optional. The deterministic ledger remains authoritative."),row(button("Validate snapshot",async()=>{const seq=generation,key=runKey;const d=await api("/v1/workbench/validate","POST",payload());if(seq!==generation||key!==runKey)return;result(d);show("Snapshot validated; no memory written.")}),button("Commit & reason",async()=>{if(submitted)throw Error("Already submitted. Clone with a new event ID for new evidence.");const d=payload();if(!d.snapshot.consent)throw Error("Consent is required");const seq=generation,key=runKey;const r=await api("/v1/workbench/run","POST",d,key);if(seq!==generation||key!==runKey)return;submitted=true;result(r);show(r.ingested?"Saved and retrieved through the actual memory API.":"Duplicate event safely ignored.")},true)));
+ editor.append(field("Import JSON snapshot",importFile),N("h3","Retrieval and review settings"),grid(field("Question / retrieval query",question),field("Top K",k)),N("p","Leave the question blank to analyze the claims in the current snapshot. Enter a question only when you want a separate retrieval query."),candidates.wrap,consent.wrap,external.wrap,N("p","Gemini is optional. The deterministic ledger remains authoritative."),row(button("Validate snapshot",async()=>{const seq=generation,key=runKey;const d=await api("/v1/workbench/validate","POST",payload());if(seq!==generation||key!==runKey)return;result(d);show("Snapshot validated; no memory written.")}),button("Commit & reason",async()=>{if(submitted)throw Error("Already submitted. Clone with a new event ID for new evidence.");const d=payload();if(!d.snapshot.consent)throw Error("Consent is required");const seq=generation,key=runKey;const wantsModel=d.allow_external;const r=await api("/v1/workbench/run","POST",{...d,allow_external:false},key);if(seq!==generation||key!==runKey)return;submitted=true;committedResult=r;adviceRequest=d.snapshot.consent_scope==="general"&&d.snapshot.sensitivity==="general"?{user_id:user,event_id:r.event_id,question:d.question,k:d.k,include_candidates:d.include_candidates}:null;result(r);show(r.ingested?"Saved and retrieved through the actual memory API.":"Duplicate event safely ignored.");if(wantsModel&&r.ingested&&adviceRequest)await requestAdvice()},true)));
 }
-function modelResult(m){const box=N("div");box.append(N("h3","Gemini / model assistance"),N("p","Model: "+m.state+(m.model?" · "+m.model:"")));
+function modelResult(m){const box=N("div");box.append(N("h3","Gemini / model assistance"),N("p","Model: "+m.state+(m.model?" · "+m.model:"")));if(m.state==="pending"){box.append(status(m.detail));return box}
  if(m.detail)box.append(N("p",(m.http_status?"HTTP "+m.http_status+" — ":"")+m.detail,"status error"));
  if(m.output){box.append(N("p",m.output.summary));if(m.output.uncertainties?.length)box.append(N("p","Uncertainty: "+m.output.uncertainties.join(" · ")));if(m.output.review_questions?.length)box.append(N("p","Review questions: "+m.output.review_questions.join(" · ")))}
  else box.append(N("p","Local evidence and confidence are shown above; no model-generated answer is implied."));
@@ -132,8 +154,19 @@ async function feedbackPage(s,seq){
  s.append(f,p);let questions=await api("/v1/questions");if(seq===generation){s.append(output("Open clarification questions",questions.questions));await refresh()}
 }
 async function benchmarkPage(s,seq){let d=await api("/v1/demo/benchmarks");if(seq!==generation)return;for(const r of d.runs){const t=N("table"),head=N("tr");["System","Current accuracy","Overall","P@5","Recall@5","p95 ms"].forEach(x=>head.append(N("th",x)));t.append(head);for(const [name,m] of Object.entries(r.metrics)){let tr=N("tr");[name,...[m.current_accuracy,m.accuracy,m.precision_at_5,m.recall_at_5].map(v=>(100*v).toFixed(2)+"%"),Number(m.query_p95_ms).toFixed(2)].forEach(x=>tr.append(N("td",x)));t.append(tr)}let wrap=N("div",undefined,"table-wrap");wrap.append(t);s.append(panel(r.run_id,N("p",r.scope),wrap,N("pre",fmt(r.comparison)),N("pre",fmt(r.not_run))))}if(!d.runs.length)s.append(panel("NOT RUN",N("p","No measured result files.")))}
+const probeButton=button("Test Gemini connection",async()=>{
+ if(!connected||!provider.enabled)throw Error("Connect with your owner token and configure Gemini first.");
+ if(!confirm("Send one minimal synthetic diagnostic request to Gemini? Provider usage may be billed."))return;
+ const seq=generation;
+ $("provider").textContent="Testing Gemini with a minimal synthetic request…";
+ const result=await api("/v1/workbench/model-check","POST",{allow_external:true});
+ if(!connected||seq!==generation)return;
+ $("provider").textContent=result.state==="completed"?"Gemini verified: "+result.model+" · "+result.elapsed_ms+" ms":"Gemini "+result.state+" · "+(result.detail||"Invalid response");
+});
+probeButton.disabled=true;
+$("provider").after(probeButton);
 for(const [i,p] of pages.entries())$("nav").append(button(p,()=>switchPage(i)));
-$("connect").onclick=async()=>{const b=$("connect");b.disabled=true;try{token=$("token").value.trim();let d=await api("/v1/workbench/status");user=d.user_id;provider=d.gemini;connected=true;$("identity").value=user;$("token").value="";$("connection").textContent="Authenticated · "+d.storage+" storage · "+d.contract;$("connection").className="status good";$("provider").textContent=provider.enabled?"Gemini configured: "+provider.model+" (connection verified only by a successful request)":"Gemini disabled / no key. Deterministic engine available.";resetDraft(sample());render()}catch(e){token="";connected=false;$("connection").textContent=e.message;$("connection").className="status error";render()}finally{b.disabled=false}};
-$("disconnect").onclick=()=>{token="";connected=false;provider={};draft=null;$("token").value="";$("connection").textContent="Disconnected.";$("provider").textContent="Provider status not checked.";render()};
+$("connect").onclick=async()=>{const b=$("connect");b.disabled=true;try{token=$("token").value.trim();let d=await api("/v1/workbench/status");user=d.user_id;provider=d.gemini;connected=true;probeButton.disabled=!provider.enabled;$("identity").value=user;$("token").value="";$("connection").textContent="Authenticated · "+d.storage+" storage · "+d.contract;$("connection").className="status good";$("provider").textContent=provider.enabled?(provider.connection_verified?"Gemini verified: ":"Gemini configured: ")+provider.model:"Gemini disabled / no key. Deterministic engine available.";resetDraft(sample());render()}catch(e){token="";connected=false;$("connection").textContent=e.message;$("connection").className="status error";render()}finally{b.disabled=false}};
+$("disconnect").onclick=()=>{token="";connected=false;provider={};draft=null;probeButton.disabled=true;$("token").value="";$("connection").textContent="Disconnected.";$("provider").textContent="Provider status not checked.";render()};
 render();
 </script></body></html>

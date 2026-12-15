@@ -34,6 +34,7 @@ def main():
             page.get_by_label("Owner access token").fill(TOKEN)
             page.get_by_role("button",name="Connect",exact=True).click()
             expect(page.get_by_text("Authenticated · ephemeral storage")).to_be_visible(timeout=15000)
+            expect(page.get_by_role("button",name="Test Gemini connection")).to_be_disabled()
             page.get_by_label("Where · Place").fill("library")
             page.get_by_label("What · Activity").fill("study")
             page.get_by_label("Predicate",exact=True).fill("browser_test_preference")

@@ -1,7 +1,9 @@
 """Interactive synthetic snapshot workbench; evidence first, model assistance optional."""
 from __future__ import annotations
 import json
+import logging
 import os
+import random
 import re
 import threading
 import time
@@ -18,6 +20,8 @@ AUTHORIZATION = "not_determined_by_memory"
 _calls = deque()
 _gate = threading.Lock()
 _concurrency = threading.BoundedSemaphore(2)
+_log = logging.getLogger('uvicorn.error')
+_verified_model = None
 
 class Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -28,6 +32,20 @@ class SnapshotRequest(Strict):
     k: int = Field(default=5, ge=1, le=20)
     include_candidates: bool = False
     allow_external: bool = False
+
+class ObservationAdviceRequest(Strict):
+    user_id: str
+    event_id: str = Field(min_length=1, max_length=200)
+    question: str = Field(default="", max_length=1500)
+    k: int = Field(default=5, ge=1, le=20)
+    include_candidates: bool = False
+    allow_external: bool = False
+
+class ProbeRequest(Strict):
+    allow_external: bool = False
+
+class ProbeResult(Strict):
+    ok: Literal[True]
 
 class ReasonRequest(Strict):
     user_id: str
@@ -64,7 +82,8 @@ def model_status():
     return {"provider": "gemini", "model": model, "configured": key_present,
             "enabled": key_present and enabled, "requires_request_consent": True,
             "scope": "synthetic-demo-only", "rate_limit": "per-process, not a billing cap",
-            "connection_verified": False}
+            "connection_verified": key_present and enabled and _verified_model == model,
+            "read_timeout_seconds": 75, "retry_policy": "one early transient retry; no automatic repeat after read timeout"}
 
 def provider_failure(response):
     """Return only controlled diagnostic text; never reveal upstream bodies or credentials."""
@@ -82,17 +101,39 @@ def provider_failure(response):
         403: "Gemini denied access. Check Google AI Studio project/API permissions and model eligibility.",
         404: "Configured Gemini model was not found or is unavailable to this key. Check PRISM_GEMINI_MODEL in AI Studio.",
         429: "Gemini quota or rate limit reached. Check AI Studio usage limits.",
-        503: "Gemini service temporarily unavailable."
+        503: "Gemini service temporarily unavailable.",
+        504: "Google did not complete generation within its deadline. Retry model assistance without committing again."
     }
     return HTTPException(code if code in messages else 502,
                          messages.get(code, "Gemini provider request failed (HTTP %s)." % code))
 
+def reserve_attempt(limit):
+    with _gate:
+        now = time.monotonic()
+        while _calls and _calls[0] <= now - 3600:
+            _calls.popleft()
+        if len(_calls) >= limit:
+            raise HTTPException(429, "Model request limit reached")
+        _calls.append(now)
+
+def generation_config(model, response_schema):
+    # Google documents low thinking for the 3.5 Flash family. Do not apply
+    # model-specific parameters to unknown model IDs.
+    config = {"temperature": 0.1, "maxOutputTokens": 2048,
+              "responseMimeType": "application/json", "responseJsonSchema": response_schema}
+    if model in ("gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.6-flash",
+                 "gemini-3.7-flash", "gemini-3.8-flash", "gemini-3-flash-preview"):
+        config["thinkingConfig"] = {"thinkingLevel": "low"}
+    return config
+
 def gemini_json(instruction, data, response_schema):
-    """Never log keys, prompts or raw provider errors. No implicit retries or tools."""
+    """Bounded interactive generation; no secrets, prompts or raw provider errors in logs."""
+    global _verified_model
     status = model_status()
     if not status["enabled"]:
         raise HTTPException(503, "Gemini is not enabled or GEMINI_API_KEY is missing. Link ENV to the service and redeploy.")
-    if not re.fullmatch(r"gemini-[a-zA-Z0-9._-]{1,100}", status["model"]):
+    model = status["model"]
+    if not re.fullmatch(r"gemini-[a-zA-Z0-9._-]{1,100}", model):
         raise HTTPException(503, "Invalid configured Gemini model")
     encoded = json.dumps(data, ensure_ascii=False, default=str)
     if len(encoded.encode("utf-8")) > 24000:
@@ -103,41 +144,66 @@ def gemini_json(instruction, data, response_schema):
         raise HTTPException(503, "Invalid model rate limit") from None
     if not _concurrency.acquire(blocking=False):
         raise HTTPException(429, "Model busy; retry later")
+    started = time.monotonic()
+    outcome = "failed"
+    attempt = 0
     try:
-        with _gate:
-            now = time.monotonic()
-            while _calls and _calls[0] <= now - 3600:
-                _calls.popleft()
-            if len(_calls) >= limit:
-                raise HTTPException(429, "Model request limit reached")
-            _calls.append(now)
-        url = "https://generativelanguage.googleapis.com/v1beta/models/" + status["model"] + ":generateContent"
-        try:
-            with httpx.Client(timeout=httpx.Timeout(30.0, connect=5.0), follow_redirects=False) as client:
-                r = client.post(url, headers={"x-goog-api-key": os.environ["GEMINI_API_KEY"].strip()},
-                    json={"systemInstruction":{"parts":[{"text": instruction}]},
-                          "contents":[{"role":"user","parts":[{"text":encoded}]}],
-                          "generationConfig":{"temperature":0.1,"maxOutputTokens":2048,
-                              "responseMimeType":"application/json","responseJsonSchema":response_schema}})
+        url = "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent"
+        body = {"systemInstruction": {"parts": [{"text": instruction}]},
+                "contents": [{"role": "user", "parts": [{"text": encoded}]}],
+                "generationConfig": generation_config(model, response_schema)}
+        # A single early retry is allowed only after a connect failure or an
+        # explicit transient server rejection. Count every attempt against quota.
+        # Never silently retry a read timeout: Google may have already billed it.
+        for attempt in (1, 2):
+            remaining = 75.0 - (time.monotonic() - started)
+            if remaining < 3:
+                raise HTTPException(504, "Gemini request budget exhausted. Retry model assistance without saving again.")
+            reserve_attempt(limit)
+            retry = False
+            try:
+                with httpx.Client(timeout=httpx.Timeout(remaining, connect=min(8.0, remaining),
+                                                        write=min(8.0, remaining), pool=min(5.0, remaining)),
+                                  follow_redirects=False) as client:
+                    r = client.post(url, headers={"x-goog-api-key": os.environ["GEMINI_API_KEY"].strip()}, json=body)
                 if not r.is_success:
-                    raise provider_failure(r)
-                candidate = r.json()["candidates"][0]
-                if candidate.get("finishReason") != "STOP":
-                    raise ValueError("Incomplete model output")
-                raw = "".join(p.get("text", "") for p in candidate["content"]["parts"] if not p.get("thought"))
-                result = json.loads(raw)
-                if not isinstance(result, dict):
-                    raise ValueError("Expected JSON object")
-                return result
-        except HTTPException:
-            raise
-        except httpx.TimeoutException:
-            raise HTTPException(504, "Gemini request timed out; the local result remains available.") from None
-        except httpx.HTTPError:
-            raise HTTPException(502, "Could not connect to Gemini; check provider connectivity.") from None
-        except (ValueError, KeyError, IndexError, TypeError):
-            raise HTTPException(502, "Gemini returned incomplete or invalid structured output.") from None
+                    if r.status_code in (502, 503, 504) and attempt == 1 and time.monotonic() - started < 15:
+                        retry = True
+                    else:
+                        raise provider_failure(r)
+                else:
+                    candidate = r.json()["candidates"][0]
+                    if candidate.get("finishReason") != "STOP":
+                        raise ValueError("Incomplete model output")
+                    raw = "".join(p.get("text", "") for p in candidate["content"]["parts"] if not p.get("thought"))
+                    result = json.loads(raw)
+                    if not isinstance(result, dict):
+                        raise ValueError("Expected JSON object")
+                    _verified_model = model
+                    outcome = "success"
+                    return result
+            except (httpx.ConnectTimeout, httpx.ConnectError):
+                if attempt == 1 and time.monotonic() - started < 15:
+                    retry = True
+                else:
+                    raise HTTPException(502, "Unable to establish a connection to Gemini. Check provider connectivity.") from None
+            except httpx.ReadTimeout:
+                raise HTTPException(504, "Gemini did not return a response within the 75-second request budget. Retry Gemini without saving again.") from None
+            except httpx.TimeoutException:
+                raise HTTPException(504, "Gemini transport timed out. Retry Gemini without saving again.") from None
+            except httpx.HTTPError:
+                raise HTTPException(502, "Gemini network request failed; check provider connectivity.") from None
+            except (ValueError, KeyError, IndexError, TypeError):
+                raise HTTPException(502, "Gemini returned incomplete or invalid structured output.") from None
+            if retry:
+                time.sleep(1.0 + random.uniform(0.0, 0.5))
+        raise HTTPException(503, "Gemini unavailable after bounded retry.")
+    except HTTPException as e:
+        outcome = "http_" + str(e.status_code)
+        raise
     finally:
+        _log.info("PRISM Gemini model=%s outcome=%s attempts=%s elapsed_ms=%d",
+                  model, outcome, attempt, (time.monotonic() - started) * 1000)
         _concurrency.release()
 
 def owner_check(p, user):
@@ -230,6 +296,12 @@ def advisory(p, question, context, allow_external, situation=None):
     except (ValueError, ValidationError):
         return {"state":"invalid_output","provider":"gemini","detail":"Response failed evidence or schema validation"}
 
+def snapshot_advice(p, o, question, context, allow_external):
+    if allow_external and (o.consent_scope != "general" or o.sensitivity != "general"):
+        return {"state":"not_requested","provider":None,"detail":"Private or sensitive snapshot stays local."}
+    return advisory(p, question or "No structured claims in this observation.", context, allow_external,
+                    {"activity":o.activity,"place":o.place} if o.consent_scope=="general" and o.sensitivity=="general" else None)
+
 def install_workbench(app, store, auth):
     @app.get("/v1/workbench/status")
     def status(p=Depends(auth)):
@@ -266,17 +338,53 @@ def install_workbench(app, store, auth):
         # Never export a private/sensitive snapshot, including an auto-generated question from its claims.
         if not ingested:
             model = {"state":"skipped_duplicate","provider":None}
-        elif body.allow_external and (o.consent_scope != "general" or o.sensitivity != "general"):
-            model = {"state":"not_requested","provider":None,"detail":"Private or sensitive snapshot stays local."}
         else:
-            model = advisory(p,question or "No structured claims in this observation.",context,body.allow_external,
-                             {"activity":o.activity,"place":o.place} if o.consent_scope=="general" and o.sensitivity=="general" else None)
+            model = snapshot_advice(p,o,question,context,body.allow_external)
         return {"ingested":ingested,"event_id":o.event_id,"preview":preview(o),"context":context,
                 "query":{"mode":"custom" if custom_question else "snapshot","effective_question":question,
                          "predicates":sorted(predicates),"situation":situation},
                 "observation_memories":receipt["memories"],"observation_assessment":local_assessment(receipt),
                 "assessment":local_assessment(context),"model_assistance":model,"correlation_id":request.state.correlation,
                 "authorization":AUTHORIZATION}
+
+    @app.post("/v1/workbench/advise-observation")
+    def advise_observation(body: ObservationAdviceRequest, p=Depends(auth)):
+        owner_check(p, body.user_id)
+        if not body.allow_external or p.user_id != "demo-persona":
+            raise HTTPException(403, "Explicit synthetic external processing consent required")
+        with store.lock:
+            # Load the immutable, authorized observation; never write or count it again.
+            o = next((e for e in store.get_events(body.user_id,p.scopes,p.sensitivities)
+                      if e.event_id == body.event_id and e.channel == "perception"), None)
+            if o is None or not o.consent:
+                raise HTTPException(404, "Committed observation is not available in this session")
+            custom = body.question.strip()
+            predicates = {c.predicate for c in o.claims}
+            question = custom or " ".join(sorted(predicates))
+            situation = {**o.context, "place":o.place, "activity":o.activity}
+            q = Query(user_id=o.user_id,query=question,k=body.k,context=situation,include_candidates=body.include_candidates)
+            context = retrieve(store,p,q,strict=True,predicates=None if custom else predicates)
+        return {"event_id":o.event_id,"model_assistance":snapshot_advice(p,o,question,context,True),
+                "authorization":AUTHORIZATION}
+
+    @app.post("/v1/workbench/model-check")
+    def model_check(body: ProbeRequest, p=Depends(auth)):
+        owner_check(p,p.user_id)
+        if not body.allow_external or p.user_id != "demo-persona":
+            raise HTTPException(403, "Explicit consent required for the synthetic provider check")
+        started = time.monotonic()
+        try:
+            result = ProbeResult.model_validate(gemini_json(
+                "Return a JSON object with ok set to true. No other text.",
+                {"test":"PRISM synthetic connectivity probe"},ProbeResult.model_json_schema()))
+            return {"state":"completed","provider":"gemini","model":model_status()["model"],
+                    "verified":result.ok,"elapsed_ms":round((time.monotonic()-started)*1000)}
+        except HTTPException as e:
+            return {"state":"unavailable","provider":"gemini","model":model_status()["model"],
+                    "http_status":e.status_code,"detail":e.detail,"elapsed_ms":round((time.monotonic()-started)*1000)}
+        except (ValueError, ValidationError):
+            return {"state":"invalid_output","provider":"gemini","model":model_status()["model"],
+                    "detail":"Connectivity response failed validation"}
 
     @app.post("/v1/workbench/reason")
     def reason(body: ReasonRequest, p=Depends(auth)):

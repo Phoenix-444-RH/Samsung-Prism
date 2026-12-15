@@ -167,3 +167,86 @@ def test_sanitized_provider_errors(status,body,expected,detail):
     import httpx
     error=wb.provider_failure(httpx.Response(status,json=body))
     assert error.status_code==expected and detail in error.detail
+
+
+@pytest.fixture
+def provider_config(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY","test-key-not-real")
+    monkeypatch.setenv("PRISM_GEMINI_ENABLED","true")
+    monkeypatch.setenv("PRISM_GEMINI_MODEL","gemini-3.5-flash")
+    monkeypatch.setenv("PRISM_GEMINI_CALLS_PER_HOUR","20")
+    monkeypatch.setattr(wb,"_calls",wb.deque())
+    monkeypatch.setattr(wb,"_verified_model",None)
+    monkeypatch.setattr(wb.time,"sleep",lambda _:None)
+
+def test_transport_timeout_retry_and_thinking(provider_config,monkeypatch):
+    import httpx
+    replies=[httpx.Response(503),httpx.Response(200,json={"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":'{"ok":true}'}]}}]})]
+    attempts=[]
+    class FakeClient:
+        def __init__(self,**kw):
+            assert kw["timeout"].read > 30
+            assert kw["follow_redirects"] is False
+        def __enter__(self): return self
+        def __exit__(self,*a): pass
+        def post(self,url,headers,json):
+            assert headers["x-goog-api-key"]=="test-key-not-real"
+            assert json["generationConfig"]["thinkingConfig"]=={"thinkingLevel":"low"}
+            attempts.append(url)
+            return replies.pop(0)
+    monkeypatch.setattr(wb.httpx,"Client",FakeClient)
+    assert wb.gemini_json("test",{},wb.ProbeResult.model_json_schema())=={"ok":True}
+    assert len(attempts)==len(wb._calls)==2
+    assert wb.model_status()["connection_verified"]
+
+def test_read_timeout_does_not_repeat_billed_request(provider_config,monkeypatch):
+    import httpx
+    from fastapi import HTTPException
+    class FakeClient:
+        def __init__(self,**kw): pass
+        def __enter__(self): return self
+        def __exit__(self,*a): pass
+        def post(self,*a,**kw): raise httpx.ReadTimeout("simulated timeout")
+    monkeypatch.setattr(wb.httpx,"Client",FakeClient)
+    with pytest.raises(HTTPException) as e:
+        wb.gemini_json("test",{},wb.ProbeResult.model_json_schema())
+    assert e.value.status_code==504
+    assert len(wb._calls)==1
+
+def test_probe_is_explicit_and_uses_no_persona_data(client,monkeypatch):
+    calls=[]
+    def model(instruction,data,schema):
+        calls.append(data)
+        return {"ok":True}
+    monkeypatch.setattr(wb,"gemini_json",model)
+    assert client.post("/v1/workbench/model-check",json={},headers=h()).status_code==403
+    assert client.post("/v1/workbench/model-check",json={"allow_external":True},headers=h("reader")).status_code==403
+    r=client.post("/v1/workbench/model-check",json={"allow_external":True},headers=h())
+    assert r.status_code==200 and r.json()["state"]=="completed"
+    assert calls==[{"test":"PRISM synthetic connectivity probe"}]
+
+def test_advice_retry_never_recommits_observation(client,monkeypatch):
+    from fastapi import HTTPException
+    body={"snapshot":snapshot(),"include_candidates":True}
+    r=client.post("/v1/workbench/run",json=body,headers=h())
+    assert r.status_code==200
+    before=client.get("/v1/beliefs",headers=h()).json()["memories"]
+    request={"user_id":"demo-persona","event_id":"edit-1","include_candidates":True,"allow_external":True}
+    def timeout(*a): raise HTTPException(504,"simulated timeout")
+    monkeypatch.setattr(wb,"gemini_json",timeout)
+    r=client.post("/v1/workbench/advise-observation",json=request,headers=h())
+    assert r.status_code==200 and r.json()["model_assistance"]["http_status"]==504
+    monkeypatch.setattr(wb,"gemini_json",lambda *a:{"summary":"No approved evidence","cited_memory_ids":[]})
+    r=client.post("/v1/workbench/advise-observation",json=request,headers=h())
+    assert r.status_code==200 and r.json()["model_assistance"]["state"]=="completed"
+    assert client.get("/v1/beliefs",headers=h()).json()["memories"]==before
+    assert client.post("/v1/workbench/advise-observation",json={**request,"allow_external":False},headers=h()).status_code==403
+    assert client.post("/v1/workbench/advise-observation",json={**request,"event_id":"unknown"},headers=h()).status_code==404
+
+def test_advice_retry_private_observation_stays_local(client,monkeypatch):
+    r=client.post("/v1/workbench/run",json={"snapshot":snapshot(consent_scope="private")},headers=h())
+    assert r.status_code==200
+    def unexpected(*a): pytest.fail("Private data cannot be exported")
+    monkeypatch.setattr(wb,"gemini_json",unexpected)
+    r=client.post("/v1/workbench/advise-observation",json={"user_id":"demo-persona","event_id":"edit-1","allow_external":True},headers=h())
+    assert r.status_code==200 and r.json()["model_assistance"]["state"]=="not_requested"
